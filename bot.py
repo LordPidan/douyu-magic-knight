@@ -29,8 +29,9 @@ import argparse
 import datetime
 import tempfile
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
+from weekly_panel import WeeklyPanel
 
-__version__ = "1.0.5"
+__version__ = "1.1.0"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT
@@ -890,6 +891,11 @@ JS_START_INFO = r"""
   if (label !== '消耗1点体力' || (aria && aria !== '开始游戏，消耗1点体力'))
     return {status:'unknown',left,total};
   if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return {status:'nf'};
+  if (click && click.hero) {
+    const href = document.querySelector('a[data-type="hero"]')?.getAttribute('href');
+    const hero = href?.match(/[?&]hid=(\d+)(?:&|#|$)/);
+    if (!hero || +hero[1] !== click.hero) return {status:'changed'};
+  }
   if (click) btn.click();
   return {status:'ok', left, total};
 }
@@ -925,10 +931,12 @@ def log(*a):
 
 class MagicKnightBot:
     def __init__(self, rid=2561707, rounds=0, headless=False, no_move=False, god=False,
-                 gap_min=0.0, gap_max=0.0, limit_dmg=False):
+                 gap_min=0.0, gap_max=0.0, limit_dmg=False, weekly=False):
         self.panel_url = ("https://www.douyu.com/pages/vibe-lab-act202608-game/home"
                           "?rid=%d&isAnchorSide=0" % rid)
         self.rounds = rounds
+        self.weekly = weekly
+        self.weekly_plan = None
         self.headless = headless
         self.no_move = no_move
         self.god = god
@@ -1050,7 +1058,8 @@ class MagicKnightBot:
         for _ in range(wait * 2):
             if self._stop:
                 return "stopped"
-            info = self.page.evaluate(JS_START_INFO, True)
+            click = {"hero": self.weekly_plan.hero} if self.weekly_plan else True
+            info = self.page.evaluate(JS_START_INFO, click)
             status = info["status"]
             if status == "ok":
                 log("当前体力 %d/%d，点击开始游戏（消耗 1 点体力）" %
@@ -1251,10 +1260,25 @@ class MagicKnightBot:
             scored.append((s, -c["idx"], c, is_new, level, name, badge))
         scored.sort(key=lambda x: -x[0])
         top = scored[0]
+        weekly_pick = False
+        if self.weekly_plan and 0 < n_active < MAX_ACTIVE_NUM and len(chs) == len(cards):
+            new_cards = {row[5]: row for row in scored
+                         if row[6] == "new" and row[5] not in lvl_by_name
+                         and row[2]["idx"] < len(chs)
+                         and chs[row[2]["idx"]].get("have") is False}
+            for target in self.weekly_plan.targets:
+                if target in new_cards:
+                    top = new_cards[target]
+                    weekly_pick = True
+                    break
         idx = top[2]["idx"]
         css = self.page.evaluate(JS_WORLD_TO_CSS, top[2]["wp"])
+        if self._stop:
+            return
         self.page.mouse.click(css[0], css[1])
         tag = "MAX" if top[0] >= 10000 else ("新" if top[3] else "升%d" % top[4])
+        if weekly_pick:
+            tag = "周成就"
         log("  升级选卡 #%d [%s] %s  (score=%d lv=%s %s)" %
             (idx, tag, top[2]["text"][:36], top[0], top[4], top[6] or "-"))
         battle_log.append({"ev": "levelup", "pick": idx, "text": top[2]["text"],
@@ -1560,9 +1584,41 @@ class MagicKnightBot:
                                                            key=lambda x: -x[1]))[:160]))
 
     # ---------- 主循环 ----------
+    def prepare_weekly(self, weekly, idx):
+        for attempt in range(2):
+            if self._stop:
+                return "stop"
+            try:
+                if attempt:
+                    self.open_panel()
+                    self.dismiss_notice()
+                panel = self.page.evaluate(JS_START_INFO, False)
+                if panel["status"] == "exhausted":
+                    log("今日体力已用完，停止挂机")
+                    return "finished"
+                if panel["status"] != "ok":
+                    raise ValueError("无法确认体力或开局消耗")
+                budget = min(self.rounds - idx, panel["left"]) if self.rounds else panel["left"]
+                self.weekly_plan = weekly.prepare(budget)
+                if not self.weekly_plan:
+                    log("周成就：免费可做的档位已全部达成，停止挂机。奖励请手动领取")
+                    return "finished"
+                p = self.weekly_plan
+                log("周成就：剩余 %d 局，理想新增 %d 枚陪伴印章，本局英雄 %s，目标技能 %s" %
+                    (budget, p.stamps, weekly.hero_names.get(p.hero, p.hero),
+                     "、".join(p.targets) or "按原评分选卡"))
+                return "ready"
+            except InterruptedError:
+                return "stop"
+            except Exception as e:
+                log("周成就：读取进度或确认出战失败，" + ("停止挂机" if attempt else "重试一次"),
+                    str(e).partition("\n")[0][:100] or type(e).__name__)
+        return "stop"
+
     def run(self):
         self.start_browser()
         try:
+            weekly = WeeklyPanel(self.page, lambda: self._stop) if self.weekly else None
             self.open_panel()
             idx = 0
             fail = 0
@@ -1574,7 +1630,16 @@ class MagicKnightBot:
                     log("已完成 %d 局，退出" % self.rounds)
                     break
                 self.dismiss_notice()      # 公告浮层会盖住「开始游戏」，开下一把前先清掉
+                if weekly:
+                    status = self.prepare_weekly(weekly, idx)
+                    if status == "finished":
+                        break
+                    if status != "ready":
+                        return
                 res = self.click_start()
+                if weekly and res != "ok":
+                    log("周成就：开局前状态变化或已停止，取消开局", res)
+                    return
                 if res == "ok":
                     fail = 0
                 elif res in ("exhausted", "unknown", "stopped"):
@@ -1613,9 +1678,11 @@ class MagicKnightBot:
                     except Exception:
                         pass
                     log("开局结果不明，为避免重复消耗体力，停止挂机")
-                    break
+                    return
                 idx += 1
                 self.run_battle(idx)
+                if self._stop:
+                    break
                 time.sleep(5)
                 if self._stop:
                     break
@@ -1629,8 +1696,15 @@ class MagicKnightBot:
                     break
                 if panel["status"] == "unknown":
                     log("无法确认仅消耗 1 点体力，停止挂机")
-                    break
+                    return
                 self.round_gap()             # 随机间隔（未设置则立即开下一把）
+            if weekly and not self._stop:
+                try:
+                    weekly.restore()
+                except InterruptedError:
+                    pass
+                except Exception as e:
+                    log("周成就：未能确认恢复原英雄，请检查出战状态", str(e)[:100])
         except KeyboardInterrupt:
             log("手动停止")
         finally:
@@ -1711,6 +1785,7 @@ if __name__ == "__main__":
     ap.add_argument("--version", action="version", version=f"%(prog)s v{__version__}")
     ap.add_argument("--rid", type=int, default=2561707, help="斗鱼房间号")
     ap.add_argument("--rounds", type=int, default=0, help="局数上限，0=不限")
+    ap.add_argument("--weekly", action="store_true", help="周成就优先")
     ap.add_argument("--headless", action="store_true", help="无头模式")
     ap.add_argument("--no-move", action="store_true", help="只开局不走位")
     ap.add_argument("--god", action="store_true", help="无敌模式（setInvincible 常驻，真实免伤）")
@@ -1722,4 +1797,4 @@ if __name__ == "__main__":
     MagicKnightBot(rid=args.rid, rounds=args.rounds,
                    headless=args.headless, no_move=args.no_move,
                    god=args.god, gap_min=args.gap_min, gap_max=args.gap_max,
-                   limit_dmg=args.limit_dmg).run()
+                   limit_dmg=args.limit_dmg, weekly=args.weekly).run()

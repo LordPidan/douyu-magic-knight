@@ -102,6 +102,12 @@ class App:
                          font=("Microsoft YaHei UI", 9), foreground="#666")
         tips.grid(row=3, column=0, columnspan=10, sticky="w", pady=(6, 0))
 
+        self.weekly = tk.BooleanVar(value=False)
+        self.weekly_box = ttk.Checkbutton(top, text="周成就优先", variable=self.weekly)
+        self.weekly_box.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(top, text="自动换英雄、优先选目标技能，按剩余局数规划陪伴印章。奖励请手动领取。",
+                  foreground="#555").grid(row=4, column=2, columnspan=8, sticky="w", pady=(6, 0))
+
         self.status = tk.StringVar(value="状态：未运行")
         ttk.Label(self.root, textvariable=self.status, anchor="w", padding=(10, 4),
                   background="#f0f0f0", font=FONT_B).pack(fill="x", pady=(4, 0))
@@ -238,6 +244,7 @@ class App:
         self.last_hud = ""
         self.stamina.set("体力查询中…")
         self.start_btn.config(state="disabled")
+        self.weekly_box.config(state="disabled")
         self.stop_btn.config(state="normal")
         self.status.set("启动中… 房间 %d | 无敌 %s" % (rid, "开" if self.god else "关"))
         gap_txt = ("立即开下一把" if gap_max <= 0
@@ -246,15 +253,16 @@ class App:
                   % (rid, rounds or "不限", "开" if self.god else "关", gap_txt),
                   "god" if self.god else None)
         self.thread = threading.Thread(target=self._run,
-                                       args=(rid, rounds, gap_min, gap_max, self.limit_dmg), daemon=True)
+                                       args=(rid, rounds, gap_min, gap_max, self.limit_dmg,
+                                             self.weekly.get()), daemon=True)
         self.thread.start()
 
-    def _run(self, rid, rounds, gap_min=0.0, gap_max=0.0, limit_dmg=False):
+    def _run(self, rid, rounds, gap_min=0.0, gap_max=0.0, limit_dmg=False, weekly=False):
         try:
             botmod.MagicKnightBot._kill_stale_chrome()
             self.bot = botmod.MagicKnightBot(rid=rid, rounds=rounds, god=self.god,
                                              gap_min=gap_min, gap_max=gap_max,
-                                             limit_dmg=limit_dmg)
+                                             limit_dmg=limit_dmg, weekly=weekly)
             self.bot.run()
         except Exception as e:
             self._log("[异常] %s" % e, "warn")
@@ -263,6 +271,7 @@ class App:
             self.root.after(0, self._on_finished)
 
     def _on_finished(self):
+        self.weekly_box.config(state="normal")
         self.start_btn.config(state="normal")
         self.stop_btn.config(state="disabled")
         self.status.set("状态：已停止")
@@ -365,6 +374,7 @@ def cli_run(argv):
     ap.add_argument("--limit-dmg", action="store_true", help="限伤模式")
     ap.add_argument("--rid", type=int, default=2561707)
     ap.add_argument("--rounds", type=int, default=0)
+    ap.add_argument("--weekly", action="store_true", help="周成就优先")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--gap-min", type=float, default=0.0, help="两局之间随机等待下限（分钟）")
     ap.add_argument("--gap-max", type=float, default=0.0, help="两局之间随机等待上限（分钟）")
@@ -386,7 +396,7 @@ def cli_run(argv):
     botmod.MagicKnightBot(rid=a.rid, rounds=a.rounds, god=a.god,
                           headless=a.headless,
                           gap_min=a.gap_min, gap_max=a.gap_max,
-                          limit_dmg=a.limit_dmg).run()
+                          limit_dmg=a.limit_dmg, weekly=a.weekly).run()
 
 
 def cli_login():
