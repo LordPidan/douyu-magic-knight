@@ -1,5 +1,9 @@
 """周成就规划。只用本周实际进度，计划中的胜场不计入进度。"""
 from dataclasses import dataclass
+from typing import NamedTuple
+
+
+MAX_ACTIVE_NUM = 5
 
 
 @dataclass(frozen=True)
@@ -23,10 +27,17 @@ class Goal:
 class Plan:
     hero: int
     stamps: int
-    targets: tuple[str, ...]
+    targets: tuple[tuple[int, str], ...]
 
 
-def plan(heroes, skills, starters, current, budget, slots=5):
+class Allocation(NamedTuple):
+    hero: int | None
+    hero_rounds: int
+    skill: int
+    skill_rounds: int
+
+
+def plan(heroes, skills, starters, current, budget, slots=MAX_ACTIVE_NUM):
     """每局一个英雄，自带技能也占一槽。假设全部胜利、所需技能均能出现。"""
     eligible = {hid: heroes[hid] for hid in starters if hid in heroes}
     if budget <= 0 or not any(g.remaining() for g in (*eligible.values(), *skills.values())):
@@ -41,35 +52,41 @@ def plan(heroes, skills, starters, current, budget, slots=5):
     for sid in sorted(set(by_skill) | set(skills)):
         hid = by_skill.get(sid)
         hero, skill = heroes.get(hid), skills.get(sid)
-        # 自带技能至少有 h 次，主动选卡只需枚举能多到达一个档位的次数。
+        # 自带技能至少覆盖英雄的出战次数，额外选卡只需枚举能多到达一个档位的次数。
         steps = [n for n, _ in skill.remaining() if n <= budget] if skill else []
         options = []
-        for h in range(budget + 1 if hid else 1):
-            for s in [h] + [n for n in steps if n > h]:
-                reward = (hero.gain(h) if hero else 0) + (skill.gain(s) if skill else 0)
-                progress = sum(min(h, max(g.awards) - g.wins) for g in (hero, skill)
-                               if g and g.remaining())
-                options.append((h, s, reward, progress))
+        for hero_rounds in range(budget + 1 if hid else 1):
+            progress = sum(min(hero_rounds, max(g.awards) - g.wins) for g in (hero, skill)
+                           if g and g.remaining())
+            hero_gain = hero.gain(hero_rounds) if hero else 0
+            for skill_rounds in [hero_rounds] + [n for n in steps if n > hero_rounds]:
+                reward = hero_gain + (skill.gain(skill_rounds) if skill else 0)
+                options.append((Allocation(hid, hero_rounds, sid, skill_rounds), reward, progress))
         updated = {}
         for (used, occupied), (earned, progress, kept, assignments) in states.items():
-            for h, s, reward, extra in options:
-                if used + h > budget:
+            for allocation, reward, extra in options:
+                if used + allocation.hero_rounds > budget:
                     break
-                if occupied + s > budget * slots:
+                if occupied + allocation.skill_rounds > budget * slots:
                     continue
-                key = used + h, occupied + s
-                score = (earned + reward, progress + extra, kept + (h if hid == current else 0))
+                key = used + allocation.hero_rounds, occupied + allocation.skill_rounds
+                score = (earned + reward, progress + extra,
+                         kept + (allocation.hero_rounds if hid == current else 0))
                 if key not in updated or score > updated[key][:3]:
-                    updated[key] = (*score, assignments + ((hid, h, sid, s),))
+                    updated[key] = (*score, assignments + (allocation,))
         states = updated
     earned, _, _, assignments = max(value for (used, _), value in states.items() if used == budget)
-    selected = max((hid for hid, h, _, _ in assignments if h),
+    selected = max((a.hero for a in assignments if a.hero_rounds),
                    key=lambda hid: (heroes[hid].priority() if hid in heroes else 0,
                                     hid == current))
     # 自带技能无需再选。必须每局拿到的技能排在首位。
-    picks = [(s == budget, s - h, skills[sid].priority(), skills[sid].name)
-             for _, h, sid, s in assignments
-             if sid != starters[selected] and sid in skills and skills[sid].remaining()]
+    picks = []
+    for allocation in assignments:
+        skill = skills.get(allocation.skill)
+        if allocation.skill != starters[selected] and skill and skill.remaining():
+            needed_picks = allocation.skill_rounds - allocation.hero_rounds
+            picks.append((allocation.skill_rounds == budget, needed_picks, skill.priority(),
+                          (allocation.skill, skill.name)))
     targets = tuple(pick[-1] for pick in sorted(picks, reverse=True)[:slots - 1])
     return Plan(selected, earned, targets)
 

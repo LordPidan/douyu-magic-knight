@@ -17,14 +17,14 @@ class PlanningTests(unittest.TestCase):
         skills = {1: Goal("剑", 3, {3: 30}), 2: Goal("月光斩", 19, {20: 100}),
                   3: Goal("飞镖", 19, {20: 100})}
         result = plan(heroes, skills, {1: 1, 2: 2}, 1, 1, slots=2)
-        self.assertEqual((result.hero, result.stamps, result.targets), (2, 200, ("飞镖",)))
+        self.assertEqual((result.hero, result.stamps, result.targets), (2, 200, ((3, "飞镖"),)))
 
     def test_use_spare_budget_for_progress_and_stop_when_done(self):
         heroes = {1: Goal("小丑皇", 0, {3: 50}), 2: Goal("小王子", 3, {3: 50})}
         skills = {1: Goal("剑", 3, {3: 30}), 3: Goal("飞镖", 0, {3: 30})}
         starters = {1: 1, 2: 2}
         result = plan(heroes, skills, starters, 2, 2)
-        self.assertEqual((result.hero, result.stamps, result.targets), (1, 0, ("飞镖",)))
+        self.assertEqual((result.hero, result.stamps, result.targets), (1, 0, ((3, "飞镖"),)))
         self.assertIsNone(plan(heroes, {1: skills[1]}, {2: 2}, 2, 30))
 
 

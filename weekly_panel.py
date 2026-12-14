@@ -21,6 +21,7 @@ class WeeklyPanel:
         self.config = None
         self.config_response = None
         self.hero_names = {}
+        self.unlocked = set()
         page.on("response", self.observe_config)
 
     def observe_config(self, response):
@@ -83,13 +84,20 @@ class WeeklyPanel:
         current = self.open_heroes()
         if self.original is None:
             self.original = current
-        unlocked = self.page.locator(UNLOCKED).evaluate_all("els => els.map(e => +e.dataset.hcid)")
+        self.unlocked = set(self.page.locator(UNLOCKED).evaluate_all("els => els.map(e => +e.dataset.hcid)"))
         starters = {int(item["id"]): int(item["heroSkillType"]) for item in self.config["hero_config_list"]
-                    if int(item["id"]) in unlocked}
+                    if int(item["id"]) in self.unlocked}
+        if self.unlocked != starters.keys():
+            raise ValueError("英雄列表与技能配置不一致")
         self.hero_names = {key: goal.name for key, goal in heroes.items()}
         result = plan(heroes, skills, starters, current, budget)
         self.deploy(current, result.hero if result else current)
         return result
+
+    def completed(self):
+        heroes, skills = self.progress()
+        return (not any(goal.remaining() for goal in skills.values())
+                and not any(heroes[hid].remaining() for hid in self.unlocked if hid in heroes))
 
     def restore(self):
         if self.original is not None and not self.stopped():

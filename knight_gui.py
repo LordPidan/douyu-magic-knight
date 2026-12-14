@@ -240,6 +240,9 @@ class App:
             gap_min, gap_max = gap_max, gap_min
             self.gap_min.set("%g" % gap_min)
             self.gap_max.set("%g" % gap_max)
+        self.bot = botmod.MagicKnightBot(rid=rid, rounds=rounds, god=self.god,
+                                         gap_min=gap_min, gap_max=gap_max,
+                                         limit_dmg=self.limit_dmg, weekly=self.weekly.get())
         self.running = True
         self.last_hud = ""
         self.stamina.set("体力查询中…")
@@ -252,17 +255,12 @@ class App:
         self._log("[系统] 开始挂机：房间 %d，局数 %s，无敌 %s，间隔 %s"
                   % (rid, rounds or "不限", "开" if self.god else "关", gap_txt),
                   "god" if self.god else None)
-        self.thread = threading.Thread(target=self._run,
-                                       args=(rid, rounds, gap_min, gap_max, self.limit_dmg,
-                                             self.weekly.get()), daemon=True)
+        self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
-    def _run(self, rid, rounds, gap_min=0.0, gap_max=0.0, limit_dmg=False, weekly=False):
+    def _run(self):
         try:
             botmod.MagicKnightBot._kill_stale_chrome()
-            self.bot = botmod.MagicKnightBot(rid=rid, rounds=rounds, god=self.god,
-                                             gap_min=gap_min, gap_max=gap_max,
-                                             limit_dmg=limit_dmg, weekly=weekly)
             self.bot.run()
         except Exception as e:
             self._log("[异常] %s" % e, "warn")
@@ -308,7 +306,7 @@ class App:
     def stop(self):
         if self.bot:
             self.bot.request_stop()
-            self._log("[系统] 停止中…（等待当前局收尾）")
+            self._log("[系统] 正在停止挂机…")
         self.stop_btn.config(state="disabled")
 
     def on_close(self):

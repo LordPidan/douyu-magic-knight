@@ -72,7 +72,7 @@ class WeeklyPanelTests(unittest.TestCase):
         elif "acthero_w.json" in route.request.url:
             route.fulfill(body="callback(" + json.dumps({"data": CONFIG}) + ")")
         else:
-            route.fulfill(body=HOME, content_type="text/html; charset=utf-8")
+            route.fulfill(body=getattr(self, "home", HOME), content_type="text/html; charset=utf-8")
 
     def test_only_deploy_free_hero_then_restore(self):
         from weekly_panel import WeeklyPanel
@@ -102,6 +102,8 @@ class WeeklyPanelTests(unittest.TestCase):
 
     def test_stop_at_completion_even_with_stamina_left(self):
         def won(app):
+            app.gap_min = 60
+            app.round_gap = Mock(side_effect=AssertionError("达成后不应等待"))
             for row in self.data["list"][:2]:
                 row["detail"][0].update(cur=3, done=1)
         self.assertEqual(self.run_bot(won), [2, "start", 1])
@@ -132,10 +134,30 @@ class WeeklyPanelTests(unittest.TestCase):
           document.querySelector('canvas').onclick=e=>picks.push(Math.floor(e.offsetX/100));
           </script>""")
         app.pick_skill_card([])
-        app.weekly_plan = Plan(2, 100, ("剑",))
+        app.weekly_plan = Plan(2, 100, ((1, "剑"),))
         app.pick_skill_card([])
         self.page.evaluate("fight.serverActiveSkills.push({},{},{},{})")
         app.pick_skill_card([])
         self.page.evaluate("scene.components=[]")
         app.pick_skill_card([])
         self.assertEqual(self.page.evaluate("picks"), [0, 1, 0, 0])
+        self.page.evaluate("""() => {
+            scene.components=[fight]; fight.serverActiveSkills.length=1;
+            cards[1].components[0].string='新技能';
+            fight.serverSkillChoices[1].skillType=99;
+        }""")
+        from weekly import Goal, plan
+        app.weekly_plan = plan({}, {99: Goal("新技能", 2, {3: 30})}, {2: 5}, 2, 1)
+        app.pick_skill_card([])
+        self.assertEqual(self.page.evaluate("picks.at(-1)"), 1)
+
+    def test_already_stopped_bot_does_not_start_browser(self):
+        app = bot.MagicKnightBot(weekly=True)
+        app.request_stop()
+        app.start_browser = Mock(side_effect=AssertionError("不应启动浏览器"))
+        app.run()
+
+    def test_exhaustion_after_deploy_restores_without_starting(self):
+        self.home = HOME.replace("main=id;", """main=id;
+            home=home.replace('3/30','0/30');""")
+        self.assertEqual(self.run_bot(lambda app: self.fail("不应开局")), [2, 1])

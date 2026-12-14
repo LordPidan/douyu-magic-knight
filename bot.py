@@ -29,6 +29,7 @@ import argparse
 import datetime
 import tempfile
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
+from weekly import MAX_ACTIVE_NUM
 from weekly_panel import WeeklyPanel
 
 __version__ = "1.1.0"
@@ -200,7 +201,6 @@ def launch_persistent(pw, user_data_dir, headless=False, viewport=GAME_VIEWPORT)
 
 # 技能体系硬上限（源码 SKILL_CONFIG 实测：maxLevel:6, maxActiveNum:5, maxPassiveNum:2）
 MAX_SKILL_LEVEL = 6      # 单技能满级（卡片显示 MAX / 终极形态）
-MAX_ACTIVE_NUM = 5       # 主动技能槽（武器）上限
 MAX_PASSIVE_NUM = 2      # 被动技能槽上限
 
 # ---------------- 注入的走位 bot ----------------
@@ -1021,6 +1021,8 @@ class MagicKnightBot:
         pg = self.page
         pg.goto(self.panel_url, wait_until="domcontentloaded", timeout=60000)
         for i in range(40):
+            if self._stop:
+                return
             time.sleep(2)
             try:
                 if pg.evaluate("() => !!(window.cc && cc.director.getScene && cc.director.getScene())"):
@@ -1071,6 +1073,8 @@ class MagicKnightBot:
 
     def wait_fight(self, timeout=30):
         for _ in range(timeout * 2):
+            if self._stop:
+                return False
             time.sleep(0.5)
             try:
                 if self.page.evaluate(JS_HAS_FIGHT):
@@ -1262,12 +1266,15 @@ class MagicKnightBot:
         top = scored[0]
         weekly_pick = False
         if self.weekly_plan and 0 < n_active < MAX_ACTIVE_NUM and len(chs) == len(cards):
-            new_cards = {row[5]: row for row in scored
-                         if row[6] == "new" and row[5] not in lvl_by_name
-                         and row[2]["idx"] < len(chs)
-                         and chs[row[2]["idx"]].get("have") is False}
-            for target in self.weekly_plan.targets:
-                if target in new_cards:
+            new_cards = {}
+            for row in scored:
+                _, _, card, _, _, name, badge = row
+                idx = card["idx"]
+                if (badge == "new" and name not in lvl_by_name and idx < len(chs)
+                        and chs[idx].get("have") is False):
+                    new_cards[chs[idx].get("type")] = row
+            for target, name in self.weekly_plan.targets:
+                if target in new_cards and new_cards[target][2]["text"].startswith(name):
                     top = new_cards[target]
                     weekly_pick = True
                     break
@@ -1606,7 +1613,7 @@ class MagicKnightBot:
                 p = self.weekly_plan
                 log("周成就：剩余 %d 局，理想新增 %d 枚陪伴印章，本局英雄 %s，目标技能 %s" %
                     (budget, p.stamps, weekly.hero_names.get(p.hero, p.hero),
-                     "、".join(p.targets) or "按原评分选卡"))
+                     "、".join(name for _, name in p.targets) or "按原评分选卡"))
                 return "ready"
             except InterruptedError:
                 return "stop"
@@ -1616,8 +1623,12 @@ class MagicKnightBot:
         return "stop"
 
     def run(self):
+        if self._stop:
+            return
         self.start_browser()
         try:
+            if self._stop:
+                return
             weekly = WeeklyPanel(self.page, lambda: self._stop) if self.weekly else None
             self.open_panel()
             idx = 0
@@ -1637,7 +1648,7 @@ class MagicKnightBot:
                     if status != "ready":
                         return
                 res = self.click_start()
-                if weekly and res != "ok":
+                if weekly and res not in ("ok", "exhausted"):
                     log("周成就：开局前状态变化或已停止，取消开局", res)
                     return
                 if res == "ok":
@@ -1669,6 +1680,8 @@ class MagicKnightBot:
                     time.sleep(8)
                     continue
                 if not self.wait_fight(35):
+                    if self._stop:
+                        return
                     log("35 秒未进入战斗（弹窗拦截/卡界面），截图排查")
                     self.sh("no_fight_%d" % idx)
                     try:
@@ -1697,6 +1710,15 @@ class MagicKnightBot:
                 if panel["status"] == "unknown":
                     log("无法确认仅消耗 1 点体力，停止挂机")
                     return
+                if weekly and max(self.gap_min, self.gap_max) > 0:
+                    try:
+                        if weekly.completed():
+                            log("周成就：免费可做的档位已全部达成，停止挂机。奖励请手动领取")
+                            break
+                    except InterruptedError:
+                        return
+                    except Exception:
+                        log("周成就：结算后暂时无法确认进度，下局前将重新读取")
                 self.round_gap()             # 随机间隔（未设置则立即开下一把）
             if weekly and not self._stop:
                 try:
