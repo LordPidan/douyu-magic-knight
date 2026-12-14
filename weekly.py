@@ -28,6 +28,8 @@ class Plan:
     hero: int
     stamps: int
     targets: tuple[tuple[int, str], ...]
+    budget: int = 0
+    skill_details: tuple[dict, ...] = ()
 
 
 class Allocation(NamedTuple):
@@ -79,16 +81,23 @@ def plan(heroes, skills, starters, current, budget, slots=MAX_ACTIVE_NUM):
     selected = max((a.hero for a in assignments if a.hero_rounds),
                    key=lambda hid: (heroes[hid].priority() if hid in heroes else 0,
                                     hid == current))
-    # 自带技能无需再选。必须每局拿到的技能排在首位。
+    # 先保住不拿就会错过档位的技能；多局计划允许调换顺序时，优先兑现下一档。
     picks = []
+    details = []
     for allocation in assignments:
         skill = skills.get(allocation.skill)
-        if allocation.skill != starters[selected] and skill and skill.remaining():
-            needed_picks = allocation.skill_rounds - allocation.hero_rounds
-            picks.append((allocation.skill_rounds == budget, needed_picks, skill.priority(),
-                          (allocation.skill, skill.name)))
+        if not skill or not skill.remaining():
+            continue
+        needed_picks = allocation.skill_rounds - allocation.hero_rounds
+        need, reward = skill.remaining()[0]
+        details.append(dict(id=allocation.skill, name=skill.name, wins=skill.wins,
+                            next_need=need, next_stamps=reward, planned=allocation.skill_rounds,
+                            manual_picks=needed_picks))
+        if allocation.skill != starters[selected]:
+            picks.append((allocation.skill_rounds == budget, needed_picks > 0,
+                          reward / need, -need, needed_picks, (allocation.skill, skill.name)))
     targets = tuple(pick[-1] for pick in sorted(picks, reverse=True)[:slots - 1])
-    return Plan(selected, earned, targets)
+    return Plan(selected, earned, targets, budget, tuple(details))
 
 
 def read_goals(config, data):

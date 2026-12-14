@@ -61,3 +61,19 @@ class ProgressTests(unittest.TestCase):
                          for kind in (311, 312)]}
         with self.assertRaises(ValueError):
             read_goals(config, data)
+
+
+class WeeklyPriorityTests(unittest.TestCase):
+    def test_earlier_stamps_when_both_tiers_still_fit(self):
+        tiers = {3: 30, 10: 50, 20: 100, 30: 150}
+        skills = {sid: Goal(name, wins, tiers) for sid, name, wins in [
+            (1, "剑", 10), (14, "立场", 10), (13, "龙卷风", 10),
+            (5, "炸弹", 11), (11, "反射粒子", 1)]}
+        # 10 局只有 40 个额外槽次。4 个百章档位消耗 39 个，不能挤出 2 个。
+        tight = plan({}, skills, {9: 9}, 9, 10)
+        self.assertEqual(tight.stamps, 400)
+        self.assertNotIn((11, "反射粒子"), tight.targets)
+        # 11 局可以同时达成 4 个百章档位和粒子的 30 章，先排单位收益更高的粒子。
+        flexible = plan({}, skills, {9: 9}, 9, 11)
+        self.assertEqual(flexible.stamps, 430)
+        self.assertEqual(flexible.targets[0], (11, "反射粒子"))

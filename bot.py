@@ -32,7 +32,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 from weekly import MAX_ACTIVE_NUM
 from weekly_panel import WeeklyPanel
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT
@@ -1211,6 +1211,43 @@ class MagicKnightBot:
                 break
         return s
 
+    def weekly_choice(self, scored, actives, choices, passive_count):
+        """先选未拥有的目标。必须留槽时，用已有技能升级或属性卡等下一次发牌。"""
+        free = MAX_ACTIVE_NUM - len(actives)
+        if free <= 0:
+            return scored[0], "主动槽已满"
+        owned = {a.get("type") for a in actives}
+        if (not owned or None in owned or len(owned) != len(actives)
+                or len(choices) != len(scored) or any(c.get("type") is None for c in choices)):
+            return scored[0], "技能信息不足"
+        pending = [(sid, name) for sid, name in self.weekly_plan.targets if sid not in owned]
+        if not pending:
+            return scored[0], "目标已拿齐"
+        new_cards = {}
+        keep_slot = []
+        for row in scored:
+            score, _, card, _, level, name, badge = row
+            idx = card["idx"]
+            if idx >= len(choices):
+                return scored[0], "候选卡不完整"
+            sid = choices[idx]["type"]
+            if sid in owned:
+                if badge != "new" and level < MAX_SKILL_LEVEL and score >= 0:
+                    keep_slot.append(row)
+            elif (passive_count < MAX_PASSIVE_NUM and
+                  card["text"].startswith((self.PASSIVE_ATK, *self.PASSIVE_HP, *self.SKILL_BLACKLIST))):
+                keep_slot.append(row)
+            elif badge == "new":
+                new_cards[sid] = row
+        for sid, name in pending:
+            if sid in new_cards and new_cards[sid][2]["text"].startswith(name):
+                return new_cards[sid], "周成就目标"
+        if len(pending) >= free:
+            if keep_slot:
+                return keep_slot[0], "保留技能槽"
+            return scored[0], "无可用留槽卡"
+        return scored[0], "目标未出现，有空余槽"
+
     def pick_skill_card(self, battle_log):
         cards = None
         cho = None
@@ -1264,28 +1301,17 @@ class MagicKnightBot:
             scored.append((s, -c["idx"], c, is_new, level, name, badge))
         scored.sort(key=lambda x: -x[0])
         top = scored[0]
-        weekly_pick = False
-        if self.weekly_plan and 0 < n_active < MAX_ACTIVE_NUM and len(chs) == len(cards):
-            new_cards = {}
-            for row in scored:
-                _, _, card, _, _, name, badge = row
-                idx = card["idx"]
-                if (badge == "new" and name not in lvl_by_name and idx < len(chs)
-                        and chs[idx].get("have") is False):
-                    new_cards[chs[idx].get("type")] = row
-            for target, name in self.weekly_plan.targets:
-                if target in new_cards and new_cards[target][2]["text"].startswith(name):
-                    top = new_cards[target]
-                    weekly_pick = True
-                    break
+        reason = ""
+        if self.weekly_plan:
+            top, reason = self.weekly_choice(scored, actives, chs, n_passive)
         idx = top[2]["idx"]
         css = self.page.evaluate(JS_WORLD_TO_CSS, top[2]["wp"])
         if self._stop:
             return
         self.page.mouse.click(css[0], css[1])
         tag = "MAX" if top[0] >= 10000 else ("新" if top[3] else "升%d" % top[4])
-        if weekly_pick:
-            tag = "周成就"
+        if reason:
+            tag = f"{reason} · {tag}"
         log("  升级选卡 #%d [%s] %s  (score=%d lv=%s %s)" %
             (idx, tag, top[2]["text"][:36], top[0], top[4], top[6] or "-"))
         battle_log.append({"ev": "levelup", "pick": idx, "text": top[2]["text"],
@@ -1299,6 +1325,8 @@ class MagicKnightBot:
             if c["idx"] == idx:
                 ar["picked"] += 1
         self._log_data({"ev": "skill_option", "ts": time.time(),
+                        "reason": reason or "普通评分", "active_types": list(lvl_by_type),
+                        "choice_types": [item.get("type") for item in chs],
                         "options": [{"card": c["text"][:60],
                                      "score": next(x[0] for x in scored if x[2]["idx"] == c["idx"]),
                                      "picked": c["idx"] == idx} for c in cards],
@@ -1391,6 +1419,11 @@ class MagicKnightBot:
         tsname = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         logfn = os.path.join(LOGDIR, "battle_%s.jsonl" % tsname)
         self._dfn = os.path.join(LOGDIR, "gamedata_%s.jsonl" % tsname)
+        if self.weekly_plan:
+            p = self.weekly_plan
+            self._log_data({"ev": "weekly_plan", "ts": time.time(), "hero": p.hero,
+                            "budget": p.budget, "stamps": p.stamps, "targets": p.targets,
+                            "skills": p.skill_details})
         blog = []
         self._seen_popups = set()
         self._popup_clicks = {}
@@ -1611,9 +1644,14 @@ class MagicKnightBot:
                     log("周成就：免费可做的档位已全部达成，停止挂机。奖励请手动领取")
                     return "finished"
                 p = self.weekly_plan
-                log("周成就：剩余 %d 局，理想新增 %d 枚陪伴印章，本局英雄 %s，目标技能 %s" %
+                log("周成就：剩余 %d 局，理想新增 %d 枚陪伴印章，本局英雄 %s，目标技能（同屏按序选）%s" %
                     (budget, p.stamps, weekly.hero_names.get(p.hero, p.hero),
                      "、".join(name for _, name in p.targets) or "按原评分选卡"))
+                details = {d["id"]: d for d in p.skill_details}
+                if p.targets:
+                    log("周成就：下一档 " + "，".join(
+                        "%s 差%d胜 +%d章" % (name, details[sid]["next_need"], details[sid]["next_stamps"])
+                        for sid, name in p.targets))
                 return "ready"
             except InterruptedError:
                 return "stop"

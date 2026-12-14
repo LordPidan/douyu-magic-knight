@@ -161,3 +161,43 @@ class WeeklyPanelTests(unittest.TestCase):
         self.home = HOME.replace("main=id;", """main=id;
             home=home.replace('3/30','0/30');""")
         self.assertEqual(self.run_bot(lambda app: self.fail("不应开局")), [2, 1])
+
+    def test_last_slot_waits_for_tornado_when_sword_can_upgrade(self):
+        from weekly import Plan
+        app = bot.MagicKnightBot(weekly=True)
+        app.page = self.page
+        app.weekly_plan = Plan(9, 0, ((1, "剑"), (14, "立场"), (13, "龙卷风"), (5, "炸弹")))
+        # 03:28 场次，第五次三选一。卡面与前后技能状态来自战报。
+        self.page.set_content("""<canvas></canvas><script>
+          const cards = ['毒液在随机位置生成并且对敌人造成伤害','攻击力攻击力提升5%','剑剑长度升级，冷却降低']
+            .map((text,i)=>({name:'skillCard'+i,activeInHierarchy:true,worldPosition:{x:50+i*100,y:75},
+              components:[{string:text}],children:[{name:i===2?'star0':'new',activeInHierarchy:true}]}));
+          const fight={__classname__:'fight',
+            serverActiveSkills:[[9,'闪电',1],[5,'炸弹',2],[14,'立场',1],[1,'剑',1]]
+              .map(([skillType,skillName,level])=>({skillType,skillName,level})),
+            serverSkillChoices:[8,103,1].map(skillType=>({skillType}))};
+          const scene={name:'popupParent',components:[fight],children:[
+            {name:'fightUpLevel',activeInHierarchy:true,getChildByName:()=>({
+              getChildByName:()=>({getChildByName:n=>cards.find(c=>c.name===n)})})}]};
+          window.cc={director:{getScene:()=>scene},view:{getVisibleSize:()=>({width:300,height:150})}};
+          document.querySelector('canvas').onclick=e=>window.pick=Math.floor(e.offsetX/100);
+          </script>""")
+        app.pick_skill_card([])
+        self.assertEqual(self.page.evaluate("window.pick"), 2)
+        # 下一屏若出现龙卷风，应立即拿到，并按真实候选顺序记录决策。
+        self.page.evaluate("""() => {
+            fight.serverSkillChoices[0].skillType=13;
+            cards[0].components[0].string='龙卷风随机方向造成伤害';
+        }""")
+        app.pick_skill_card([])
+        self.assertEqual(self.page.evaluate("window.pick"), 0)
+
+    def test_simultaneous_new_targets_follow_plan_not_base_score(self):
+        from weekly import Plan
+        app = bot.MagicKnightBot(weekly=True)
+        app.weekly_plan = Plan(9, 130, ((11, "反射粒子"), (5, "炸弹")))
+        choices = [{"type": 5}, {"type": 11}, {"type": 13}]
+        rows = [(score, -idx, {"text": name, "idx": idx}, True, 0, name, "new")
+                for idx, (score, name) in enumerate([(120, "炸弹"), (109, "反射粒子"), (117, "龙卷风")])]
+        top, reason = app.weekly_choice(sorted(rows, reverse=True), [{"type": 9}], choices, 0)
+        self.assertEqual((top[5], reason), ("反射粒子", "周成就目标"))
