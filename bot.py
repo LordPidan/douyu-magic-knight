@@ -8,11 +8,11 @@
   2. 点击「开始游戏」（DOM 按钮）
   3. 向页面注入 JS bot：读取 Cocos 引擎运行时状态（fight/player/enemy/dropProp），
      直接写 keyboardInput.dir 实现走位（躲怪 + 吸经验宝石）
-  4. 升级弹窗(fightUpLevel)自动选中间技能卡；死亡/结算等弹窗自动点确认
-  5. 一局结束后自动开下一局；全程状态落盘到 logs/*.jsonl
+  4. 升级弹窗(fightUpLevel)按评分选卡；胜利收下奖励，失败退出
+  5. 一局结束后有体力才开下一局；全程状态落盘到 logs/*.jsonl
 
 用法：
-  python bot.py                    # 默认挂机，直到手动 Ctrl+C 或免费次数用尽
+  python bot.py                    # 默认挂机，直到手动 Ctrl+C 或体力用尽
   python bot.py --rounds 3         # 只打 3 局
   python bot.py --rid 2561707      # 指定房间号
   python bot.py --no-move          # 只开局不走位（对照用）
@@ -30,6 +30,7 @@ import datetime
 import tempfile
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 
+__version__ = "1.0.5"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT
@@ -50,7 +51,7 @@ def _writable(d):
 # 不可写时（如装在 Program Files）回退到 %LOCALAPPDATA%\MagicKnight
 DATA_DIR = APP_DIR if _writable(APP_DIR) else os.path.join(
     os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "MagicKnight")
-PROFILE = os.path.join(DATA_DIR, "chrome_profile")
+PROFILE = os.environ.get("MAGIC_KNIGHT_PROFILE") or os.path.join(DATA_DIR, "chrome_profile")
 LOGDIR = os.path.join(DATA_DIR, "logs")
 
 
@@ -152,7 +153,11 @@ def find_chrome():
 CHROME = find_chrome()
 
 
-def launch_persistent(pw, user_data_dir, headless=False, viewport=(1500, 940)):
+# Cocos 按 750 固定宽度缩放，横屏会裁掉 750×1334 设计画面底部的结算按钮。
+GAME_VIEWPORT = (405, 720)
+
+
+def launch_persistent(pw, user_data_dir, headless=False, viewport=GAME_VIEWPORT):
     """按候选顺序启动持久化浏览器，返回 (ctx, exe)。
 
     逐个候选尝试；每个候选重试 2 次（第一次失败通常是 profile 残留占用）。
@@ -655,12 +660,13 @@ JS_POPUP_TARGET = r"""
   const pops = pp.children.filter(c=>c.activeInHierarchy);
   if (!pops.length) return null;
   let node = pops.find(c=>c.name===args.popup);
-  if (!node) node = pops[0];
+  if (!node) return null;
   if (args.child) {
     const dig=(n,d)=>{ if(!n.children||!n.children.length) return null;
       for(const c of n.children){ if(c.name===args.child && c.activeInHierarchy) return c;
         const r=dig(c,d+1); if(r) return r; } return null; };
-    const ch = dig(node,0); if (ch) node = ch;
+    const ch = dig(node,0); if (!ch) return null;
+    node = ch;
     const wp = node.worldPosition;
     return {buttons:[{name:node.name, wp:{x:wp.x,y:wp.y}, label:childLabel(node)}]};
   }
@@ -676,13 +682,14 @@ JS_POPUP_TARGET = r"""
     }
     for(const c of (n.children||[])) w2(c);
   })(node);
-  return {buttons: buttons};
+  return {buttons, revive: node.name==='fightPause' && /复活|鱼翅|送出/.test(childLabel(node))};
 }
 """
 
 JS_ACTIVE_POPUPS = r"""
 () => {
   const s = cc.director.getScene(); let pp=null;
+  if (!s) return [];
   (function w(n){ if(pp) return; if(n.name==='popupParent'){pp=n;return;}
     for(const c of n.children) w(c); })(s);
   if (!pp) return [];
@@ -868,35 +875,23 @@ JS_SNAPSHOT = r"""
 }
 """
 
-# 开始游戏按钮状态：免费 or 骑士币价格（免费次数用尽后显示 1000）
+# 在同一次页面调用里核对体力、消耗和点击目标。忽略旁边的抽奖链接和获取体力按钮。
 JS_START_INFO = r"""
-() => {
-  [...document.querySelectorAll('*')]
-    .filter(e=>e.scrollHeight>e.clientHeight+50 && e.clientHeight>200)
-    .forEach(e=>e.scrollTop=e.scrollHeight);
-  const items = [...document.querySelectorAll('button,a')].filter(e=>
-    /Action-module_item/.test(e.className||''));
-  if (!items.length) return null;
-  const btn = items.find(e => e.tagName === 'BUTTON') || items[items.length-1];
-  const t = (btn.innerText||'').replace(/\s+/g,'');
-  if (/免费/.test(t)) return {free: true};
-  const m = t.match(/(\d+)/);
-  if (m) return {free: false, cost: parseInt(m[1], 10), text: t.slice(0,20)};
-  return {free: false, cost: 0, text: t.slice(0,20)};
-}
-"""
-
-CLICK_START_JS = r"""
-() => {
-  [...document.querySelectorAll('*')]
-    .filter(e=>e.scrollHeight>e.clientHeight+50 && e.clientHeight>200)
-    .forEach(e=>e.scrollTop=e.scrollHeight);
-  const items = [...document.querySelectorAll('button,a')].filter(e=>
-    /Action-module_item/.test(e.className||''));
-  const btn = items.find(e => e.tagName === 'BUTTON') || (items.length ? items[items.length-1] : null);
-  if (!btn) return 'nf';
-  btn.click();
-  return 'ok';
+(click) => {
+  const entry = document.querySelector('[class*="Overview-module_staminaEntry"] strong');
+  const btn = document.querySelector('button[data-type="game"]');
+  const amount = (entry?.textContent || '').trim().match(/^(\d+)\s*\/\s*(\d+)$/);
+  if (!amount || !entry.getClientRects().length) return {status:'nf'};
+  const left = Number(amount[1]), total = Number(amount[2]);
+  if (left === 0) return {status:'exhausted', left, total};
+  if (!btn || !btn.getClientRects().length) return {status:'nf'};
+  const label = (btn.innerText || '').replace(/\s/g,'');
+  const aria = (btn.getAttribute('aria-label') || '').replace(/\s/g,'');
+  if (label !== '消耗1点体力' || (aria && aria !== '开始游戏，消耗1点体力'))
+    return {status:'unknown',left,total};
+  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return {status:'nf'};
+  if (click) btn.click();
+  return {status:'ok', left, total};
 }
 """
 
@@ -1000,18 +995,9 @@ class MagicKnightBot:
             if "panelInfo" in r.url:
                 try:
                     self.panel_state["body"] = r.text()[:200]
-                    j = r.json()
-                    d = (j or {}).get("data") or {}
-                    self.coin = d.get("coin")
-                    self.coin_at = time.time()
-                    cg = d.get("curGameInfo") or {}
-                    self.free_left = cg.get("leftDayFreeGameNum")
                 except Exception:
                     pass
         self.ctx.on("response", on_resp)
-        self.coin = None
-        self.coin_at = 0
-        self.free_left = None
 
     def stop(self):
         try:
@@ -1037,7 +1023,7 @@ class MagicKnightBot:
             raise RuntimeError("Cocos 引擎加载超时（未登录？网络？）")
         time.sleep(3)
         if "用户未登录" in self.panel_state.get("body", ""):
-            raise RuntimeError("斗鱼未登录：请先运行 probe/login2.py 扫码登录")
+            raise RuntimeError("斗鱼未登录：请先在助手中点击「登录斗鱼」")
         log("面板就绪")
 
     def dismiss_notice(self):
@@ -1060,43 +1046,19 @@ class MagicKnightBot:
             return False
 
     def click_start(self, wait=30):
-        """等「开始游戏」按钮出现；返回 'ok'(免费点了) / ('cost', 单价) / 'nf'(无按钮)"""
+        """仅允许明确消耗 1 点体力的开局，余量从当前面板实时读取。"""
         for _ in range(wait * 2):
-            info = self.page.evaluate(JS_START_INFO)
-            if info:
-                if info.get("free"):
-                    self.page.evaluate(CLICK_START_JS)
-                    log("点击开始游戏: 免费局")
-                    return "ok"
-                if info.get("cost"):
-                    return ("cost", info["cost"])
-                return "nf"
+            if self._stop:
+                return "stopped"
+            info = self.page.evaluate(JS_START_INFO, True)
+            status = info["status"]
+            if status == "ok":
+                log("当前体力 %d/%d，点击开始游戏（消耗 1 点体力）" %
+                    (info["left"], info["total"]))
+            if status != "nf":
+                return status
             time.sleep(0.5)
         return "nf"
-
-    def refresh_coin(self):
-        """重载面板刷新骑士币余额（panelInfo 明文 coin），返回最新余额或 None"""
-        log("刷新骑士币余额（重载面板）...")
-        self.coin = None
-        try:
-            self.page.reload(wait_until="domcontentloaded", timeout=60000)
-        except Exception as e:
-            log("reload 失败:", str(e)[:80])
-            return self.coin
-        try:
-            for i in range(30):
-                time.sleep(1)
-                if self.coin is not None:
-                    break
-                if self.page.evaluate(
-                        "() => !!(window.cc && cc.director.getScene && cc.director.getScene())"):
-                    time.sleep(3)
-                    if self.coin is not None:
-                        break
-        except Exception:
-            pass
-        log("余额: coin=%s 免费次数=%s" % (self.coin, self.free_left))
-        return self.coin
 
     def wait_fight(self, timeout=30):
         for _ in range(timeout * 2):
@@ -1113,38 +1075,49 @@ class MagicKnightBot:
     PAY_WORDS = ("鱼翅", "充值", "购买", "支付", "¥", "元", "元/", "获得", "升级", "购买次数")
 
     def popup_click(self, popup, child=None, prefer="free"):
-        """prefer: free=优先非付费按钮; primary=点名 primaryButton; secondary=点名 secondaryButton"""
+        """返回实际点击的按钮。结算需确认弹窗已消失才算成功。"""
         t = self.page.evaluate(JS_POPUP_TARGET, {"popup": popup, "child": child})
         if not t or not t.get("buttons"):
             return False
         btns = t["buttons"]
 
-        def pick():
-            if child:
-                return btns[0]
-            if prefer == "secondary":
-                for b in btns:
-                    if b["name"] == "secondaryButton":
-                        return b
-            # 免费优先：label 不含付费词
-            for b in btns:
-                if not any(w in (b.get("label") or "") for w in self.PAY_WORDS):
-                    return b
-            if prefer == "free":
-                # 全是付费按钮：宁可不点，也不能花钱
-                log("  !! 弹窗[%s] 只有付费按钮，跳过不点: %s" %
-                    (popup, [(b["name"], b.get("label")) for b in btns]))
-                return None
-            return btns[0]
-
-        b = pick()
+        if popup == "fightStop":
+            # 胜利时收下奖励，失败后退出。同名节点也要校验文案。
+            b = next((b for b in btns if b["name"] == "collectButton" and b["label"] == "收下"), None)
+            if not b:
+                b = next((b for b in btns if b["label"] == "退出"), None)
+        elif child:
+            b = btns[0]
+        elif popup == "fightPause":
+            # 实测失败复活页的「继续游戏」消耗鱼翅。
+            target = "继续游戏" if prefer == "resume" and not t.get("revive") else "结束游戏"
+            b = next((b for b in btns if b["label"] == target), None)
+        else:
+            b = next((b for b in btns
+                      if (prefer != "secondary" or b["name"] == "secondaryButton")
+                      and b["label"] and not any(w in b["label"] for w in self.PAY_WORDS)), None)
         if not b:
-            return False
+            log("  弹窗[%s] 未找到可确认的免费按钮，跳过" % popup)
+            return None
         css = self.page.evaluate(JS_WORLD_TO_CSS, b["wp"])
+        if popup == "fightStop":
+            viewport = self.page.viewport_size
+            if not (0 <= css[0] < viewport["width"] and 0 <= css[1] < viewport["height"]):
+                log("结算按钮在画面外，调整竖屏后重新定位", css)
+                width, height = GAME_VIEWPORT
+                self.page.set_viewport_size({"width": width, "height": height})
+                return False
         self.page.mouse.click(css[0], css[1])
-        self._last_btn = b["name"]
-        log("  点击弹窗[%s] 按钮=%s 文字='%s'" % (popup, b["name"], b.get("label", "")))
-        return True
+        if popup == "fightStop":
+            try:
+                self.page.wait_for_function(
+                    "() => !(" + JS_ACTIVE_POPUPS + ")().includes('fightStop')", timeout=3000)
+            except PWTimeoutError:
+                log("点击%s后结算弹窗仍在，等待重试" % b["label"], css)
+                return False
+            log("已确认结算弹窗关闭")
+        log("  点击弹窗[%s] 按钮=%s 文字='%s'" % (popup, b["name"], b["label"]))
+        return b
 
     # ---- 升级三选一策略 ----
     # 依据（2026-09-08 采集 8 次弹窗 24 张候选卡 + 斗鱼规则帖）：
@@ -1302,35 +1275,35 @@ class MagicKnightBot:
 
     def handle_popups(self, pops, battle_log):
         self._popup_clicks = getattr(self, "_popup_clicks", {})
+        self._seen_popups = getattr(self, "_seen_popups", set())
         for pop in pops:
             if pop == "fightUpLevel":
                 self.pick_skill_card(battle_log)
                 continue
             self._popup_clicks[pop] = self._popup_clicks.get(pop, 0) + 1
             n = self._popup_clicks[pop]
-            if n > 12:
-                # 同一弹窗连点 12 次仍未关闭（如结算网络慢/交互失效）-> 兜底重载
-                log("  弹窗[%s] %d 次点击未关闭，重载面板兜底" % (pop, n))
+            if n > (3 if pop == "fightStop" else 12):
+                log("  弹窗[%s] %d 次尝试未关闭，重载面板兜底" % (pop, n - 1))
                 self.sh("popup_stuck_%s" % re.sub(r"\W", "_", pop)[:20])
                 self.recover_home()
                 battle_log.append({"ev": "popup_stuck_reload", "popup": pop, "ts": time.time()})
-                return
-            if re.search(r"revive|relive|fuhuo|revive", pop, re.I):
-                ok = self.popup_click(pop, prefer="secondary")
-                if not ok:
-                    self.popup_click(pop, prefer="free")
-                battle_log.append({"ev": "revive_decline", "popup": pop, "ts": time.time()})
-            else:
-                if n <= 2 and pop not in self._seen_popups:
-                    self._seen_popups.add(pop)
-                    log("  处理弹窗:", pop)
-                    self.sh("popup_%s" % re.sub(r"\W", "_", pop)[:24])
-                ok = self.popup_click(pop, prefer="free")
-                if ok and n % 3 == 0:
-                    log("  弹窗[%s] 持续未关（第 %d 次点击），放慢节奏" % (pop, n))
-                time.sleep(1.5 if n > 2 else 0.2)
-                battle_log.append({"ev": "popup", "popup": pop, "click": n,
-                                   "btn": self._last_btn, "ts": time.time()})
+                return "popup-reload" if pop == "fightStop" else None
+            if re.search(r"revive|relive|fuhuo", pop, re.I):
+                if self.popup_click(pop, prefer="secondary"):
+                    battle_log.append({"ev": "revive_decline", "popup": pop, "ts": time.time()})
+                continue
+            if pop not in self._seen_popups:
+                self._seen_popups.add(pop)
+                log("  处理弹窗:", pop)
+                self.sh("popup_%s" % re.sub(r"\W", "_", pop)[:24])
+            button = self.popup_click(pop)
+            if not button:
+                continue
+            battle_log.append({"ev": "popup", "popup": pop, "click": n,
+                               "btn": button["name"], "label": button["label"], "ts": time.time()})
+            if pop == "fightStop":
+                return "collected" if button["label"] == "收下" else "defeated"
+            time.sleep(1.5 if n > 2 else 0.2)
 
     def sh(self, name):
         try:
@@ -1347,8 +1320,8 @@ class MagicKnightBot:
                 self.page.mouse.click(css[0], css[1])
                 time.sleep(2)
                 pops = self.page.evaluate(JS_ACTIVE_POPUPS)
-                if pops:
-                    self.handle_popups(pops, [])
+                if pops == ["fightPause"]:
+                    self.popup_click("fightPause", prefer="resume")
         except Exception as e:
             log("resume 失败:", str(e)[:80])
 
@@ -1391,6 +1364,8 @@ class MagicKnightBot:
         self._seen_popups = set()
         self._popup_clicks = {}
         self._skill_archive = {}     # 技能档案：name/type -> {seen, picked, maxLevel}
+        self._last_skills = {}
+        st = {}
         self._bmax = {"kills": 0, "gold": 0}   # 局内击杀/金币峰值（局末 hud 会清空）
         if self.god:
             try:
@@ -1492,8 +1467,16 @@ class MagicKnightBot:
                         if a.get("level") not in ar["levels"]:
                             ar["levels"].append(a.get("level"))
                 self._log_data(rec)
+            hud = st.get("hud") or {}
+            for key in ("kills", "gold"):
+                value = str(hud.get(key) or "").replace(",", "")
+                if value.isdecimal():
+                    self._bmax[key] = max(self._bmax[key], int(value))
             if st.get("popups"):
-                self.handle_popups(st["popups"], blog)
+                result = self.handle_popups(st["popups"], blog)
+                if result:
+                    end_reason = result
+                    break
             if not st.get("fight"):
                 end_reason = "fight-gone"
                 break
@@ -1510,16 +1493,6 @@ class MagicKnightBot:
                 last_progress = now
                 last_timer = timer
             if int(now) % 30 == 0:
-                hud = st.get("hud") or {}
-                try:
-                    if hud.get("kills"):
-                        self._bmax["kills"] = max(self._bmax["kills"],
-                                                  int(str(hud["kills"]).replace(",", "")))
-                    if hud.get("gold"):
-                        self._bmax["gold"] = max(self._bmax["gold"],
-                                                 int(str(hud["gold"]).replace(",", "")))
-                except Exception:
-                    pass
                 log("  局内 分钟=%s 击杀=%s 金币=%s 敌人=%s 最近=%s Boss=%s(%s) 箱=%s 稀有=%s 距=%s 血=%s 无敌=%s 限伤=%s 弹窗=%s" %
                     (hud.get("timer"), hud.get("kills"), hud.get("gold"),
                      st.get("enemies"), st.get("nearest"),
@@ -1533,6 +1506,20 @@ class MagicKnightBot:
         else:
             end_reason = "timeout"
 
+        # 战斗节点可能比结算界面先消失，先收尾再写入胜负。
+        if end_reason == "fight-gone":
+            for _ in range(8):
+                if self._stop:
+                    break
+                time.sleep(1)
+                pops = self.page.evaluate(JS_ACTIVE_POPUPS)
+                if pops:
+                    result = self.handle_popups(pops, blog)
+                    if result:
+                        end_reason = result
+                        break
+                elif self.page.evaluate(JS_START_INFO, False)["status"] != "nf":
+                    break
         self.sh("battle_end_%d" % idx)
         log("本局结束（%s），用时 %.0f 秒；事件: %s" %
             (end_reason, time.time() - t0, [e["ev"] for e in blog]))
@@ -1552,9 +1539,7 @@ class MagicKnightBot:
         kills = self._bmax["kills"] or (st.get("hud") or {}).get("kills") or ""
         gold = self._bmax["gold"] or (st.get("hud") or {}).get("gold") or ""
         hud_t = (st.get("hud") or {}).get("timer") or ""
-        # 胜利判定：结算弹窗点到 collectButton「收下」= 通关奖励
-        is_victory = any(e.get("ev") == "popup" and e.get("btn") == "collectButton"
-                         for e in blog)
+        is_victory = end_reason == "collected"
         build_rec = {
             "battleId": st.get("battleId"), "ts": time.time(),
             "duration": round(time.time() - t0), "end": end_reason,
@@ -1569,21 +1554,10 @@ class MagicKnightBot:
         except Exception:
             pass
         log("搭配存档: %s | %s 击杀=%s 金币=%s | %s" % (
-            "胜" if is_victory else "败" if end_reason == "fight-gone" else end_reason,
+            "胜" if is_victory else "败" if end_reason == "defeated" else end_reason,
             round(time.time() - t0), kills, gold,
             ", ".join("%s(%d)" % (k, v) for k, v in sorted(active_now.items(),
                                                            key=lambda x: -x[1]))[:160]))
-        time.sleep(6)   # 等结算弹窗弹出
-        # 清残留弹窗（点各弹窗主按钮直到清空）
-        for _ in range(8):
-            try:
-                pops = self.page.evaluate(JS_ACTIVE_POPUPS)
-            except Exception:
-                break
-            if not pops:
-                break
-            self.handle_popups(pops, blog)
-            time.sleep(1.5)
 
     # ---------- 主循环 ----------
     def run(self):
@@ -1603,23 +1577,14 @@ class MagicKnightBot:
                 res = self.click_start()
                 if res == "ok":
                     fail = 0
-                elif isinstance(res, tuple) and res[0] == "cost":
-                    need = res[1]
-                    coin = self.coin if self.coin is not None else self.refresh_coin()
-                    if coin is None:
-                        log("无法获取骑士币余额，重载刷新")
-                        self.refresh_coin()
-                        coin = self.coin
-                    if coin is not None and coin >= need:
-                        log("免费次数已用完，用骑士币开一局（余额 %s ≥ %d）" % (coin, need))
-                        self.page.evaluate(CLICK_START_JS)
-                        fail = 0
-                    else:
-                        log("骑士币不足（余额 %s < 所需 %d），自动停止挂机" % (coin, need))
-                        self.sh("coin_not_enough")
-                        break
+                elif res in ("exhausted", "unknown", "stopped"):
+                    if res == "exhausted":
+                        log("今日体力已用完，停止挂机")
+                    elif res == "unknown":
+                        log("无法确认仅消耗 1 点体力，停止挂机")
+                    break
                 else:
-                    # 按钮未找到：公告浮层 / 战斗中接管 / 界面异常恢复 / 次数耗尽
+                    # 按钮未找到：公告浮层 / 战斗中接管 / 界面异常恢复
                     if self.dismiss_notice():
                         continue                    # 关掉公告后立刻重试（不算失败）
                     if self.wait_fight(2):
@@ -1647,14 +1612,23 @@ class MagicKnightBot:
                             self.handle_popups(pops, [])
                     except Exception:
                         pass
-                    time.sleep(10)
-                    continue
+                    log("开局结果不明，为避免重复消耗体力，停止挂机")
+                    break
                 idx += 1
                 self.run_battle(idx)
                 time.sleep(5)
+                if self._stop:
+                    break
+                panel = self.page.evaluate(JS_START_INFO, False)
+                if "left" in panel:
+                    log("结算后体力 %d/%d" % (panel["left"], panel["total"]))
                 if self.rounds and idx >= self.rounds:
                     continue                 # 已是最后一局，不必等待
-                if self._stop:
+                if panel["status"] == "exhausted":
+                    log("今日体力已用完，停止挂机")
+                    break
+                if panel["status"] == "unknown":
+                    log("无法确认仅消耗 1 点体力，停止挂机")
                     break
                 self.round_gap()             # 随机间隔（未设置则立即开下一把）
         except KeyboardInterrupt:
@@ -1734,6 +1708,7 @@ def has_login():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--version", action="version", version=f"%(prog)s v{__version__}")
     ap.add_argument("--rid", type=int, default=2561707, help="斗鱼房间号")
     ap.add_argument("--rounds", type=int, default=0, help="局数上限，0=不限")
     ap.add_argument("--headless", action="store_true", help="无头模式")

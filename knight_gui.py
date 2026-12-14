@@ -30,14 +30,14 @@ class App:
         self.thread = None
         self.bot = None
         self.last_hud = ""
-        root.title("魔法骑士 · 挂机助手")
+        root.title(f"魔法骑士 · 挂机助手 v{botmod.__version__}")
         root.geometry("1000x640")
         root.minsize(900, 540)
         self._build()
         botmod.add_log_sink(LOG_Q.put)
         root.after(150, self._pump)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self._log("就绪。点「无敌模式」开关键，再点「开始挂机」。")
+        self._log("就绪。每局消耗 1 点体力，体力用完自动停止。不会用骑士币开局。")
         self._log("首次使用请先点「登录斗鱼」登录账号（登录态会保存在本机）。")
         self._log("数据目录：%s" % botmod.DATA_DIR, "dim")
         if not botmod.CHROME:
@@ -94,6 +94,10 @@ class App:
         ttk.Label(gap_box, text="分钟   （留空 / 0 = 立即开下一把）",
                   font=("Microsoft YaHei UI", 9), foreground="#666").pack(side="left", padx=(8, 0))
 
+        self.stamina = tk.StringVar(value="体力待查询 · 每局 1 点")
+        ttk.Label(top, textvariable=self.stamina, font=FONT_B).grid(
+            row=2, column=6, columnspan=4, sticky="w", pady=(8, 0))
+
         tips = ttk.Label(top, text="无敌=真实免伤；限伤=每次受伤固定为总血量5%~10%、低于20%立刻回满（两者互斥，都会主动打精英/Boss）；都关=常规躲避流",
                          font=("Microsoft YaHei UI", 9), foreground="#666")
         tips.grid(row=3, column=0, columnspan=10, sticky="w", pady=(6, 0))
@@ -132,6 +136,12 @@ class App:
                 elif "失败" in line or "异常" in line or "不足" in line or "!!" in line:
                     tag = "warn"
                 self._log(line, tag)
+                energy = re.search(r"(当前|结算后)体力 (\d+/\d+)", line)
+                if energy:
+                    title = "开局前" if energy[1] == "当前" else "结算后"
+                    self.stamina.set("%s体力 %s · 每局 1 点" % (title, energy[2]))
+                elif "今日体力已用完" in line:
+                    self.stamina.set("今日体力已用完")
                 m = re.search(r"=== 第 (\d+) 局 ===", line)
                 if m:
                     self.last_hud = "第 %s 局" % m.group(1)
@@ -226,6 +236,7 @@ class App:
             self.gap_max.set("%g" % gap_max)
         self.running = True
         self.last_hud = ""
+        self.stamina.set("体力查询中…")
         self.start_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
         self.status.set("启动中… 房间 %d | 无敌 %s" % (rid, "开" if self.god else "关"))
@@ -307,6 +318,7 @@ def selftest():
         out.append(str(s))
     ok = True
     try:
+        p("version=%s" % botmod.__version__)
         p("frozen=%s" % botmod.IS_FROZEN)
         p("app_dir=%s" % botmod.APP_DIR)
         p("data_dir=%s" % botmod.DATA_DIR)
