@@ -30,6 +30,8 @@ class Plan:
     targets: tuple[tuple[int, str], ...]
     budget: int = 0
     skill_details: tuple[dict, ...] = ()
+    alternatives: tuple[tuple[int, str], ...] = ()
+    starter: tuple[int, str] | None = None
 
 
 class Allocation(NamedTuple):
@@ -82,6 +84,7 @@ def plan(heroes, skills, starters, current, budget, slots=MAX_ACTIVE_NUM):
                    key=lambda hid: (heroes[hid].priority() if hid in heroes else 0,
                                     hid == current))
     # 先保住不拿就会错过档位的技能；多局计划允许调换顺序时，优先兑现下一档。
+    starter = starters[selected]
     picks = []
     details = []
     for allocation in assignments:
@@ -92,12 +95,17 @@ def plan(heroes, skills, starters, current, budget, slots=MAX_ACTIVE_NUM):
         need, reward = skill.remaining()[0]
         details.append(dict(id=allocation.skill, name=skill.name, wins=skill.wins,
                             next_need=need, next_stamps=reward, planned=allocation.skill_rounds,
-                            manual_picks=needed_picks))
-        if allocation.skill != starters[selected]:
+                            starter_rounds=allocation.hero_rounds, manual_picks=needed_picks))
+        if allocation.skill != starter and (needed_picks or allocation.hero_rounds < need):
             picks.append((allocation.skill_rounds == budget, needed_picks > 0,
                           reward / need, -need, needed_picks, (allocation.skill, skill.name)))
-    targets = tuple(pick[-1] for pick in sorted(picks, reverse=True)[:slots - 1])
-    return Plan(selected, earned, targets, budget, tuple(details))
+    ranked = sorted(picks, reverse=True)
+    targets = tuple(pick[-1] for pick in ranked[:slots - 1])
+    # 备选只包括仍需手选的技能。完全由未来出战英雄覆盖的场次无需再抢槽。
+    alternatives = tuple(target for _, requires_pick, _, _, _, target in ranked[slots - 1:]
+                         if requires_pick)
+    starter_name = skills[starter].name if starter in skills else f"技能#{starter}"
+    return Plan(selected, earned, targets, budget, tuple(details), alternatives, (starter, starter_name))
 
 
 def read_goals(config, data):

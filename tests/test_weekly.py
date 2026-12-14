@@ -27,6 +27,14 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual((result.hero, result.stamps, result.targets), (1, 0, ((3, "飞镖"),)))
         self.assertIsNone(plan(heroes, {1: skills[1]}, {2: 2}, 2, 30))
 
+    def test_future_companion_covers_skill_without_an_extra_pick(self):
+        heroes = {1: Goal("小丑皇", 2, {3: 50}), 2: Goal("小王子", 2, {3: 50})}
+        skills = {1: Goal("剑", 2, {3: 30}), 2: Goal("月光斩", 2, {3: 30})}
+        result = plan(heroes, skills, {1: 1, 2: 2}, 1, 2)
+        self.assertEqual(result.stamps, 160)
+        self.assertEqual(result.starter, (1, "剑"))
+        self.assertEqual((result.targets, result.alternatives), ((), ()))
+
 
 class ProgressTests(unittest.TestCase):
     def test_only_unearned_weekly_stamps_count(self):

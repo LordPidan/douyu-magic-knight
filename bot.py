@@ -32,7 +32,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 from weekly import MAX_ACTIVE_NUM
 from weekly_panel import WeeklyPanel
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT
@@ -1239,9 +1239,11 @@ class MagicKnightBot:
                 keep_slot.append(row)
             elif badge == "new":
                 new_cards[sid] = row
-        for sid, name in pending:
-            if sid in new_cards and new_cards[sid][2]["text"].startswith(name):
-                return new_cards[sid], "周成就目标"
+        for candidates, reason in ((pending, "周成就目标"),
+                                   (self.weekly_plan.alternatives, "周成就备选")):
+            for sid, name in candidates:
+                if sid in new_cards and new_cards[sid][2]["text"].startswith(name):
+                    return new_cards[sid], reason
         if len(pending) >= free:
             if keep_slot:
                 return keep_slot[0], "保留技能槽"
@@ -1423,6 +1425,7 @@ class MagicKnightBot:
             p = self.weekly_plan
             self._log_data({"ev": "weekly_plan", "ts": time.time(), "hero": p.hero,
                             "budget": p.budget, "stamps": p.stamps, "targets": p.targets,
+                            "starter": p.starter, "alternatives": p.alternatives,
                             "skills": p.skill_details})
         blog = []
         self._seen_popups = set()
@@ -1644,9 +1647,11 @@ class MagicKnightBot:
                     log("周成就：免费可做的档位已全部达成，停止挂机。奖励请手动领取")
                     return "finished"
                 p = self.weekly_plan
-                log("周成就：剩余 %d 局，理想新增 %d 枚陪伴印章，本局英雄 %s，目标技能（同屏按序选）%s" %
-                    (budget, p.stamps, weekly.hero_names.get(p.hero, p.hero),
+                log("周成就：剩余 %d 局，理想新增 %d 枚陪伴印章，本局英雄 %s，伴生技能 %s，目标技能（同屏按序选）%s" %
+                    (budget, p.stamps, weekly.hero_names.get(p.hero, p.hero), p.starter[1],
                      "、".join(name for _, name in p.targets) or "按原评分选卡"))
+                if p.alternatives:
+                    log("周成就：计划内备选 " + "、".join(name for _, name in p.alternatives))
                 details = {d["id"]: d for d in p.skill_details}
                 if p.targets:
                     log("周成就：下一档 " + "，".join(

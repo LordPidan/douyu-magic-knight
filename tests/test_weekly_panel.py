@@ -201,3 +201,41 @@ class WeeklyPanelTests(unittest.TestCase):
                 for idx, (score, name) in enumerate([(120, "炸弹"), (109, "反射粒子"), (117, "龙卷风")])]
         top, reason = app.weekly_choice(sorted(rows, reverse=True), [{"type": 9}], choices, 0)
         self.assertEqual((top[5], reason), ("反射粒子", "周成就目标"))
+
+    def test_white_ghost_picks_planned_field_instead_of_ice_arrow(self):
+        # 04:03 白幽灵，已持有伴生闪电与魔法球。第 4 次三选一。
+        from weekly import Goal, plan
+        names = "剑 月光斩 飞镖 火球 炸弹 胡萝卜 寒冰箭 毒液 闪电 魔法球 反射粒子 激光 龙卷风 立场 陨石"
+        wins = [17, 8, 3, 4, 12, 4, 3, 3, 7, 8, 1, 8, 6, 7, 4]
+        skills = {i: Goal(name, count, {3: 30, 10: 50, 20: 100, 30: 150})
+                  for i, (name, count) in enumerate(zip(names.split(), wins), 1)}
+        app = bot.MagicKnightBot(weekly=True)
+        app.weekly_plan = plan({}, skills, {9: 9}, 9, 14)
+        self.assertEqual(app.weekly_plan.targets, ((13, "龙卷风"), (1, "剑"), (12, "激光"), (10, "魔法球")))
+        self.assertEqual(app.weekly_plan.starter, (9, "闪电"))
+        self.assertEqual(app.weekly_plan.alternatives, ((2, "月光斩"), (14, "立场"), (11, "反射粒子"), (5, "炸弹")))
+        lightning = next(d for d in app.weekly_plan.skill_details if d["id"] == 9)
+        self.assertEqual((lightning["starter_rounds"], lightning["manual_picks"]), (14, 0))
+        app.page = self.page
+        self.page.set_content("""<canvas></canvas><script>
+          const cards = ['寒冰箭攻击随机目标并冻结','毒液在随机位置生成并且对敌人造成伤害','立场对范围内敌人造成伤害']
+            .map((text,i)=>({name:'skillCard'+i,activeInHierarchy:true,worldPosition:{x:50+i*100,y:75},
+              components:[{string:text}],children:[{name:'new',activeInHierarchy:true}]}));
+          const fight={__classname__:'fight',
+            serverActiveSkills:[{skillType:9,level:2},{skillType:10,level:1}],
+            serverSkillChoices:[7,8,14].map(skillType=>({skillType}))};
+          const scene={name:'popupParent',components:[fight],children:[
+            {name:'fightUpLevel',activeInHierarchy:true,getChildByName:()=>({
+              getChildByName:()=>({getChildByName:n=>cards.find(c=>c.name===n)})})}]};
+          window.cc={director:{getScene:()=>scene},view:{getVisibleSize:()=>({width:300,height:150})}};
+          document.querySelector('canvas').onclick=e=>window.pick=Math.floor(e.offsetX/100);
+          </script>""")
+        app.pick_skill_card([])
+        self.assertEqual(self.page.evaluate("window.pick"), 2)
+        # 同屏有本局目标和备选时，仍然先选目标。
+        self.page.evaluate("""() => {
+            fight.serverSkillChoices[1].skillType=13;
+            cards[1].components[0].string='龙卷风随机方向造成伤害';
+        }""")
+        app.pick_skill_card([])
+        self.assertEqual(self.page.evaluate("window.pick"), 1)
