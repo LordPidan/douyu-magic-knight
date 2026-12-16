@@ -40,6 +40,14 @@ class Allocation(NamedTuple):
     skill: int
     skill_rounds: int
 
+    def pick_risk(self, budget):
+        # 12 月 16 日连续 30 局，非伴生技能在满槽前出现 297/420 次。
+        # 用十分之一局为单位，只惩罚超过约七成机会的手选需求。
+        # 平方让相同的超额场次分摊到不同技能，少依赖某个技能连续出现。
+        manual = self.skill_rounds - self.hero_rounds
+        chances = budget - self.hero_rounds
+        return max(0, 10 * manual - 7 * chances) ** 2
+
 
 def plan(heroes, skills, starters, current, budget, slots=MAX_ACTIVE_NUM):
     """每局一个英雄，自带技能也占一槽。假设全部胜利、所需技能均能出现。"""
@@ -50,9 +58,8 @@ def plan(heroes, skills, starters, current, budget, slots=MAX_ACTIVE_NUM):
     by_skill = {skill: hero for hero, skill in starters.items()}
     if current not in starters or len(by_skill) != len(starters):
         raise ValueError("无法确认出战英雄或自带技能")
-    # 同等收益时，多积累有效进度，再优先保留当前英雄。
-    # (已分配英雄场次, 已占技能槽次) -> (新增印章, 有效进度, 保留场次, 分配明细)
-    states = {(0, 0): (0, 0, 0, ())}
+    # (已分配英雄场次, 已占技能槽次) -> (新增印章, 负手选风险, 有效进度, 保留场次, 分配明细)
+    states = {(0, 0): (0, 0, 0, 0, ())}
     for sid in sorted(set(by_skill) | set(skills)):
         hid = by_skill.get(sid)
         hero, skill = heroes.get(hid), skills.get(sid)
@@ -65,21 +72,22 @@ def plan(heroes, skills, starters, current, budget, slots=MAX_ACTIVE_NUM):
             hero_gain = hero.gain(hero_rounds) if hero else 0
             for skill_rounds in [hero_rounds] + [n for n in steps if n > hero_rounds]:
                 reward = hero_gain + (skill.gain(skill_rounds) if skill else 0)
-                options.append((Allocation(hid, hero_rounds, sid, skill_rounds), reward, progress))
+                allocation = Allocation(hid, hero_rounds, sid, skill_rounds)
+                options.append((allocation, reward, allocation.pick_risk(budget), progress))
         updated = {}
-        for (used, occupied), (earned, progress, kept, assignments) in states.items():
-            for allocation, reward, extra in options:
+        for (used, occupied), (earned, safety, progress, kept, assignments) in states.items():
+            for allocation, reward, risk, extra in options:
                 if used + allocation.hero_rounds > budget:
                     break
                 if occupied + allocation.skill_rounds > budget * slots:
                     continue
                 key = used + allocation.hero_rounds, occupied + allocation.skill_rounds
-                score = (earned + reward, progress + extra,
+                score = (earned + reward, safety - risk, progress + extra,
                          kept + (allocation.hero_rounds if hid == current else 0))
-                if key not in updated or score > updated[key][:3]:
+                if key not in updated or score > updated[key][:4]:
                     updated[key] = (*score, assignments + (allocation,))
         states = updated
-    earned, _, _, assignments = max(value for (used, _), value in states.items() if used == budget)
+    earned, _, _, _, assignments = max(value for (used, _), value in states.items() if used == budget)
     selected = max((a.hero for a in assignments if a.hero_rounds),
                    key=lambda hid: (heroes[hid].priority() if hid in heroes else 0,
                                     hid == current))

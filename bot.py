@@ -32,7 +32,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 from weekly import MAX_ACTIVE_NUM
 from weekly_panel import WeeklyPanel
 
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT
@@ -202,6 +202,8 @@ def launch_persistent(pw, user_data_dir, headless=False, viewport=GAME_VIEWPORT)
 # 技能体系硬上限（源码 SKILL_CONFIG 实测：maxLevel:6, maxActiveNum:5, maxPassiveNum:2）
 MAX_SKILL_LEVEL = 6      # 单技能满级（卡片显示 MAX / 终极形态）
 MAX_PASSIVE_NUM = 2      # 被动技能槽上限
+# 近期完整的 30 局每局选卡 22～28 次，末段允许备选或其他未完成技能补位。
+WEEKLY_WAIT_PICKS = 18
 
 # ---------------- 注入的走位 bot ----------------
 # 策略：出现即拾取（用户要求：经验宝石绿/红出现就立刻去吃，血瓶/磁铁同吃）
@@ -1211,8 +1213,8 @@ class MagicKnightBot:
                 break
         return s
 
-    def weekly_choice(self, scored, actives, choices, passive_count):
-        """先选未拥有的目标。必须留槽时，用已有技能升级或属性卡等下一次发牌。"""
+    def weekly_choice(self, scored, actives, choices, passive_count, picks_done=0):
+        """给不能再漏的目标留槽，临近结算或被迫拿新技能时尽量积累有效进度。"""
         free = MAX_ACTIVE_NUM - len(actives)
         if free <= 0:
             return scored[0], "主动槽已满"
@@ -1220,7 +1222,8 @@ class MagicKnightBot:
         if (not owned or None in owned or len(owned) != len(actives)
                 or len(choices) != len(scored) or any(c.get("type") is None for c in choices)):
             return scored[0], "技能信息不足"
-        pending = [(sid, name) for sid, name in self.weekly_plan.targets if sid not in owned]
+        plan = self.weekly_plan
+        pending = [(sid, name) for sid, name in plan.targets if sid not in owned]
         if not pending:
             return scored[0], "目标已拿齐"
         new_cards = {}
@@ -1239,11 +1242,34 @@ class MagicKnightBot:
                 keep_slot.append(row)
             elif badge == "new":
                 new_cards[sid] = row
-        for candidates, reason in ((pending, "周成就目标"),
-                                   (self.weekly_plan.alternatives, "周成就备选")):
-            for sid, name in candidates:
-                if sid in new_cards and new_cards[sid][2]["text"].startswith(name):
-                    return new_cards[sid], reason
+
+        def offered(sid, name):
+            return sid in new_cards and new_cards[sid][2]["text"].startswith(name)
+
+        for sid, name in pending:
+            if offered(sid, name):
+                return new_cards[sid], "周成就目标"
+        missing = {sid for sid, _ in pending}
+        manual = [d for d in plan.skill_details if d["id"] in missing and d["manual_picks"]]
+        early = picks_done < WEEKLY_WAIT_PICKS
+        # 只拦截挤占紧缺槽位的备选。已经出现的本局目标直接拿，避免白等。
+        if keep_slot and early:
+            urgent = [d for d in manual if d["planned"] == plan.budget
+                      or (d["next_need"] == 1 and not d["starter_rounds"])]
+            if len(urgent) >= free:
+                return keep_slot[0], "为紧急周成就目标留槽"
+        for sid, name in plan.alternatives:
+            if offered(sid, name):
+                return new_cards[sid], "周成就备选"
+        if keep_slot and len(pending) >= free and (manual or early):
+            return keep_slot[0], "保留技能槽"
+        # 被迫拿新技能，或末段只剩积累进度的目标时，跳过已完成或已由伴生覆盖的技能。
+        progress = [d for d in plan.skill_details if d["starter_rounds"] < d["next_need"]
+                    and offered(d["id"], d["name"])]
+        if progress:
+            best = max(progress, key=lambda d: (d["next_stamps"] / d["next_need"],
+                                                -d["next_need"], new_cards[d["id"]][0]))
+            return new_cards[best["id"]], "积累周成就进度"
         if len(pending) >= free:
             if keep_slot:
                 return keep_slot[0], "保留技能槽"
@@ -1305,7 +1331,8 @@ class MagicKnightBot:
         top = scored[0]
         reason = ""
         if self.weekly_plan:
-            top, reason = self.weekly_choice(scored, actives, chs, n_passive)
+            picks_done = sum(e["ev"] == "levelup" for e in battle_log)
+            top, reason = self.weekly_choice(scored, actives, chs, n_passive, picks_done)
         idx = top[2]["idx"]
         css = self.page.evaluate(JS_WORLD_TO_CSS, top[2]["wp"])
         if self._stop:

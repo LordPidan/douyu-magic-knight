@@ -72,6 +72,18 @@ class ProgressTests(unittest.TestCase):
 
 
 class WeeklyPriorityTests(unittest.TestCase):
+    def test_equal_stamps_prefer_two_skills_over_needing_the_same_card_every_game(self):
+        skills = {1: Goal("剑", 8, {10: 50}), 2: Goal("月光斩", 8, {10: 50}),
+                  12: Goal("激光", 16, {20: 100})}
+        result = plan({}, skills, {9: 9}, 9, 4, slots=2)
+        self.assertEqual(result.stamps, 100)
+        self.assertEqual({d["id"]: d["manual_picks"] for d in result.skill_details},
+                         {1: 2, 2: 2, 12: 0})
+        # 手选风险只打破平局，不能牺牲理想新增印章。
+        skills[12] = Goal("激光", 26, {30: 150})
+        result = plan({}, skills, {9: 9}, 9, 4, slots=2)
+        self.assertEqual((result.stamps, result.targets), (150, ((12, "激光"),)))
+
     def test_earlier_stamps_when_both_tiers_still_fit(self):
         tiers = {3: 30, 10: 50, 20: 100, 30: 150}
         skills = {sid: Goal(name, wins, tiers) for sid, name, wins in [

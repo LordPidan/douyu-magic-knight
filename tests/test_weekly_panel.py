@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import sync_playwright
 
 import bot
+from weekly import Plan
 
 
 HOME = """<div class="Overview-module_staminaEntry-test"><strong>3/30</strong></div>
@@ -44,6 +45,63 @@ CONFIG = {"hero_config_list": [{"id": i, "heroSkillType": i} for i in (1, 2, 3)]
           "hero_achieve": {"weekHeroAchieveList": [goal(1, "小丑皇", 50), goal(2, "小王子", 50),
                                                  goal(3, "安娜", 200)],
                            "weekSkillAchieveList": [goal(1, "剑", 30)]}}
+
+
+class WeeklyChoiceTests(unittest.TestCase):
+    def choose(self, plan, owned, cards, picks_done=0):
+        app = bot.MagicKnightBot(weekly=True)
+        app.weekly_plan = plan
+        rows = [(score, -i, {"text": text, "idx": i}, sid not in owned, int(sid in owned),
+                 text, "stars" if sid in owned else "new")
+                for i, (sid, text, score) in enumerate(cards)]
+        top, _ = app.weekly_choice(sorted(rows, reverse=True), [{"type": x} for x in owned],
+                                   [{"type": x} for x, _, _ in cards], 0, picks_done)
+        return top[5]
+
+    def test_reserve_only_needed_slots_until_late_in_battle(self):
+        # 04:07 第 11 次选卡。激光距下一档 3 胜，但拿完计划内全部档位需要 13/13 胜。
+        plan = Plan(10, 1700, ((12, "激光"), (13, "龙卷风"), (2, "月光斩"), (9, "闪电")),
+                    budget=13, alternatives=((14, "立场"), (5, "炸弹")), skill_details=(
+                        dict(id=12, name="激光", planned=13, manual_picks=13, next_need=3, starter_rounds=0),))
+        cards = [(5, "炸弹", 120), (103, "攻击力", 60), (14, "立场区域扩大", 72.2)]
+        owned = [10, 2, 13, 14]
+        self.assertEqual(self.choose(plan, owned, cards, 10), "立场区域扩大")
+        self.assertEqual(self.choose(plan, owned, cards, bot.WEEKLY_WAIT_PICKS), "炸弹")
+        self.assertEqual(self.choose(plan, [10, 2, 14], cards), "炸弹")
+        self.assertEqual(self.choose(plan, owned, [cards[0], (6, "胡萝卜", 120), (3, "飞镖", 117)]), "炸弹")
+
+    def test_one_win_away_reserves_against_alternatives_but_accepts_an_offered_target(self):
+        plan = Plan(10, 1300, ((1, "剑"), (12, "激光"), (14, "立场"), (9, "闪电")),
+                    budget=8, alternatives=((5, "炸弹"),), skill_details=(
+                        dict(id=12, name="激光", planned=1, manual_picks=1, next_need=1, starter_rounds=0),))
+        owned = [10, 1, 9, 14]
+        cards = [(104, "经验拾取范围", -100), (5, "炸弹", 120), (14, "立场区域扩大", 100)]
+        self.assertEqual(self.choose(plan, owned, cards), "立场区域扩大")
+        cards[0] = (12, "激光", 120)
+        self.assertEqual(self.choose(plan, owned, cards), "激光")
+
+    def test_forced_new_skill_earns_progress_instead_of_repeating_finished_tiers(self):
+        # 06:05 月光斩与魔法球已完成，反射粒子虽够不到下一档，仍能积累进度。
+        plan = Plan(13, 50, ((1, "剑"), (12, "激光"), (4, "火球"), (15, "陨石")),
+                    budget=2, skill_details=(
+                        dict(id=11, name="反射粒子", next_need=7, next_stamps=50, starter_rounds=0),))
+        cards = [(11, "反射粒子", 109), (10, "魔法球", 117), (2, "月光斩", 125)]
+        self.assertEqual(self.choose(plan, [13, 1], cards), "反射粒子")
+        cards[0] = (11, "未知技能", 109)
+        self.assertEqual(self.choose(plan, [13, 1], cards), "月光斩")
+
+    def test_late_spare_slot_builds_progress_without_displacing_a_reachable_tier(self):
+        # 05:53 第 19 次选卡。剩 3 局，剑还差 6 胜，陨石还差 5 胜。
+        owned = [13, 10, 9, 5]
+        cards = [(101, "移速", -100), (9, "闪电增加闪电数量", 116), (15, "陨石", 130)]
+        skills = (dict(id=1, name="剑", manual_picks=0, planned=0, next_need=6, starter_rounds=0),
+                  dict(id=15, name="陨石", next_need=5, next_stamps=50, starter_rounds=0))
+        plan = Plan(13, 500, ((1, "剑"),), budget=3, skill_details=skills)
+        self.assertEqual(self.choose(plan, owned, cards, 17), "闪电增加闪电数量")
+        self.assertEqual(self.choose(plan, owned, cards, 18), "陨石")
+        reachable = Plan(13, 650, ((1, "剑"),), budget=3, skill_details=(
+            dict(skills[0], manual_picks=2, planned=2, next_need=2), skills[1]))
+        self.assertEqual(self.choose(reachable, owned, cards, 18), "闪电增加闪电数量")
 
 
 @unittest.skipUnless(bot.CHROME, "需要 Chrome 或 Edge")
@@ -211,9 +269,11 @@ class WeeklyPanelTests(unittest.TestCase):
                   for i, (name, count) in enumerate(zip(names.split(), wins), 1)}
         app = bot.MagicKnightBot(weekly=True)
         app.weekly_plan = plan({}, skills, {9: 9}, 9, 14)
-        self.assertEqual(app.weekly_plan.targets, ((13, "龙卷风"), (1, "剑"), (12, "激光"), (10, "魔法球")))
+        # 同为 980 章，新分配无需连续 14 局手选龙卷风，立场仍在计划内。
+        self.assertEqual(app.weekly_plan.stamps, 980)
+        self.assertEqual(app.weekly_plan.targets, ((1, "剑"), (12, "激光"), (2, "月光斩"), (10, "魔法球")))
         self.assertEqual(app.weekly_plan.starter, (9, "闪电"))
-        self.assertEqual(app.weekly_plan.alternatives, ((2, "月光斩"), (14, "立场"), (11, "反射粒子"), (5, "炸弹")))
+        self.assertEqual(app.weekly_plan.alternatives, ((14, "立场"), (11, "反射粒子"), (13, "龙卷风"), (5, "炸弹")))
         lightning = next(d for d in app.weekly_plan.skill_details if d["id"] == 9)
         self.assertEqual((lightning["starter_rounds"], lightning["manual_picks"]), (14, 0))
         app.page = self.page
@@ -234,8 +294,8 @@ class WeeklyPanelTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("window.pick"), 2)
         # 同屏有本局目标和备选时，仍然先选目标。
         self.page.evaluate("""() => {
-            fight.serverSkillChoices[1].skillType=13;
-            cards[1].components[0].string='龙卷风随机方向造成伤害';
+            fight.serverSkillChoices[1].skillType=12;
+            cards[1].components[0].string='激光随机方向造成伤害';
         }""")
         app.pick_skill_card([])
         self.assertEqual(self.page.evaluate("window.pick"), 1)
