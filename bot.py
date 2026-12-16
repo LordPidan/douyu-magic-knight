@@ -32,7 +32,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 from weekly import MAX_ACTIVE_NUM
 from weekly_panel import WeeklyPanel
 
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT

@@ -13,6 +13,8 @@ chrome_profile/
 魔法骑士自动挂机/run.log
 logs/
 run.log
+gui_settings.json
+gui_settings.*.tmp
 selftest.txt
 
 # 打包产物走 Release，不进仓库

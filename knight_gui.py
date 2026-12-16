@@ -4,12 +4,15 @@
 用法：
     python knight_gui.py          或双击「启动桌面助手.bat」
 """
+import json
+import math
 import os
 import re
 import sys
 import queue
 import threading
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk, messagebox
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +22,26 @@ import bot as botmod                       # noqa: E402
 LOG_Q = queue.Queue()
 FONT = ("Microsoft YaHei UI", 10)
 FONT_B = ("Microsoft YaHei UI", 10, "bold")
+DEFAULT_RID = "2561707"
+
+
+def _parse_input(name, text):
+    if name in ("rid", "rounds"):
+        default = DEFAULT_RID if name == "rid" else "0"
+        try:
+            value = int(text or default)
+        except ValueError:
+            raise ValueError("房间号和局数必须是整数") from None
+        if value < 0 or (name == "rid" and value == 0):
+            raise ValueError("房间号必须大于 0，局数不能是负数")
+        return value
+    try:
+        value = float(text or "0")
+    except ValueError:
+        raise ValueError("随机间隔必须是数字（分钟），可以留空") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("随机间隔必须是有限的非负数")
+    return value
 
 
 class App:
@@ -34,6 +57,10 @@ class App:
         root.geometry("1000x640")
         root.minsize(900, 540)
         self._build()
+        self.settings_path = Path(botmod.DATA_DIR) / "gui_settings.json"
+        self._inputs = {"rid": self.rid, "rounds": self.rounds,
+                        "gap_min": self.gap_min, "gap_max": self.gap_max}
+        self._load_settings()
         botmod.add_log_sink(LOG_Q.put)
         root.after(150, self._pump)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -53,7 +80,7 @@ class App:
         top.pack(fill="x")
 
         ttk.Label(top, text="房间号", font=FONT).grid(row=0, column=0, sticky="w")
-        self.rid = tk.StringVar(value="2561707")
+        self.rid = tk.StringVar(value=DEFAULT_RID)
         ttk.Entry(top, textvariable=self.rid, width=12, font=FONT).grid(row=0, column=1, padx=(4, 14))
 
         ttk.Label(top, text="局数(0=不限)", font=FONT).grid(row=0, column=2, sticky="w")
@@ -122,6 +149,57 @@ class App:
         for tag, color in (("god", "#c62828"), ("win", "#2e7d32"),
                            ("warn", "#ef6c00"), ("dim", "#888")):
             self.text.tag_config(tag, foreground=color)
+
+    # ---------- 桌面设置 ----------
+    def _valid_inputs(self, data):
+        for name in self._inputs:
+            text = data.get(name)
+            if not isinstance(text, str):
+                continue
+            text = text.strip()
+            try:
+                _parse_input(name, text)
+            except ValueError:
+                continue
+            yield name, text
+
+    def _load_settings(self):
+        self._saved_inputs = {}
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("设置格式错误")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            self._log(f"读取设置失败，已使用默认设置：{exc}", "warn")
+            return
+        self._saved_inputs.update(self._valid_inputs(data))
+        for name, text in self._saved_inputs.items():
+            self._inputs[name].set(text)
+        self.weekly.set(data.get("weekly") is True)
+        self.god = data.get("mode") == "god"
+        self.limit_dmg = data.get("mode") == "limit_dmg"
+        self._sync_mode_buttons()
+
+    def _save_settings(self):
+        # 关窗时可能有尚未填完的内容，逐项保留上一次有效值。
+        self._saved_inputs.update(self._valid_inputs(
+            {name: var.get() for name, var in self._inputs.items()}))
+        data = self._saved_inputs.copy()
+        data["weekly"] = self.weekly.get()
+        data["mode"] = "god" if self.god else "limit_dmg" if self.limit_dmg else "normal"
+        temp = self.settings_path.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            temp.replace(self.settings_path)
+        except OSError as exc:
+            self._log(f"保存设置失败：{exc}", "warn")
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ---------- 日志 ----------
     def _log(self, msg, tag=None):
@@ -219,20 +297,12 @@ class App:
                                  "未检测到 Chrome/Edge。\n请先安装 Google Chrome，或设置环境变量 CHROME_PATH 指向 chrome.exe")
             return
         try:
-            rid = int((self.rid.get() or "2561707").strip())
-            rounds = int((self.rounds.get() or "0").strip())
-        except ValueError:
-            messagebox.showwarning("输入错误", "房间号和局数必须是数字")
-            return
-        # 随机间隔（分钟）：留空 = 0 = 立即开下一把
-        try:
-            gap_min = float((self.gap_min.get() or "0").strip() or 0)
-            gap_max = float((self.gap_max.get() or "0").strip() or 0)
-        except ValueError:
-            messagebox.showwarning("输入错误", "随机间隔必须是数字（分钟），可以留空")
-            return
-        if gap_min < 0 or gap_max < 0:
-            messagebox.showwarning("输入错误", "随机间隔不能是负数")
+            rid = _parse_input("rid", self.rid.get().strip())
+            rounds = _parse_input("rounds", self.rounds.get().strip())
+            gap_min = _parse_input("gap_min", self.gap_min.get().strip())
+            gap_max = _parse_input("gap_max", self.gap_max.get().strip())
+        except ValueError as exc:
+            messagebox.showwarning("输入错误", str(exc))
             return
         if gap_max <= 0 and gap_min > 0:      # 只填了前面一格 -> 当成固定间隔
             gap_max = gap_min
@@ -240,6 +310,7 @@ class App:
             gap_min, gap_max = gap_max, gap_min
             self.gap_min.set("%g" % gap_min)
             self.gap_max.set("%g" % gap_max)
+        self._save_settings()
         self.bot = botmod.MagicKnightBot(rid=rid, rounds=rounds, god=self.god,
                                          gap_min=gap_min, gap_max=gap_max,
                                          limit_dmg=self.limit_dmg, weekly=self.weekly.get())
@@ -314,6 +385,7 @@ class App:
             if not messagebox.askokcancel("退出", "挂机还在运行，确定退出？"):
                 return
             self.bot.request_stop()
+        self._save_settings()
         self.root.destroy()
 
 
