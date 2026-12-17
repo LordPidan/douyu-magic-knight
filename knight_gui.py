@@ -135,6 +135,13 @@ class App:
         ttk.Label(top, text="自动换英雄、优先选目标技能，按剩余局数规划陪伴印章。奖励请手动领取。",
                   foreground="#555").grid(row=4, column=2, columnspan=8, sticky="w", pady=(6, 0))
 
+        self.debug = tk.BooleanVar(value=True)
+        self.debug_box = ttk.Checkbutton(top, text="调试模式", variable=self.debug,
+                                         command=self.toggle_debug)
+        self.debug_box.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(top, text="记录页面帧率、可见性和窗口状态。关闭后仍会检测卡顿并保护体力。",
+                  foreground="#555").grid(row=5, column=2, columnspan=8, sticky="w", pady=(6, 0))
+
         self.status = tk.StringVar(value="状态：未运行")
         ttk.Label(self.root, textvariable=self.status, anchor="w", padding=(10, 4),
                   background="#f0f0f0", font=FONT_B).pack(fill="x", pady=(4, 0))
@@ -178,6 +185,7 @@ class App:
         for name, text in self._saved_inputs.items():
             self._inputs[name].set(text)
         self.weekly.set(data.get("weekly") is True)
+        self.debug.set(data.get("debug") is not False)
         self.god = data.get("mode") == "god"
         self.limit_dmg = data.get("mode") == "limit_dmg"
         self._sync_mode_buttons()
@@ -188,6 +196,7 @@ class App:
             {name: var.get() for name, var in self._inputs.items()}))
         data = self._saved_inputs.copy()
         data["weekly"] = self.weekly.get()
+        data["debug"] = self.debug.get()
         data["mode"] = "god" if self.god else "limit_dmg" if self.limit_dmg else "normal"
         temp = self.settings_path.with_suffix(f".{os.getpid()}.tmp")
         try:
@@ -200,6 +209,12 @@ class App:
                 temp.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def toggle_debug(self):
+        if self.bot:
+            self.bot.debug = self.debug.get()
+        self._save_settings()
+        self._log("[系统] 调试模式已" + ("开启" if self.debug.get() else "关闭"))
 
     # ---------- 日志 ----------
     def _log(self, msg, tag=None):
@@ -313,7 +328,8 @@ class App:
         self._save_settings()
         self.bot = botmod.MagicKnightBot(rid=rid, rounds=rounds, god=self.god,
                                          gap_min=gap_min, gap_max=gap_max,
-                                         limit_dmg=self.limit_dmg, weekly=self.weekly.get())
+                                         limit_dmg=self.limit_dmg, weekly=self.weekly.get(),
+                                         debug=self.debug.get())
         self.running = True
         self.last_hud = ""
         self.stamina.set("体力查询中…")
@@ -445,6 +461,7 @@ def cli_run(argv):
     ap.add_argument("--rid", type=int, default=2561707)
     ap.add_argument("--rounds", type=int, default=0)
     ap.add_argument("--weekly", action="store_true", help="周成就优先")
+    ap.add_argument("--no-debug", action="store_true", help="关闭额外的渲染诊断采集")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--gap-min", type=float, default=0.0, help="两局之间随机等待下限（分钟）")
     ap.add_argument("--gap-max", type=float, default=0.0, help="两局之间随机等待上限（分钟）")
@@ -466,7 +483,7 @@ def cli_run(argv):
     botmod.MagicKnightBot(rid=a.rid, rounds=a.rounds, god=a.god,
                           headless=a.headless,
                           gap_min=a.gap_min, gap_max=a.gap_max,
-                          limit_dmg=a.limit_dmg, weekly=a.weekly).run()
+                          limit_dmg=a.limit_dmg, weekly=a.weekly, debug=not a.no_debug).run()
 
 
 def cli_login():

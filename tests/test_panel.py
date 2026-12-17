@@ -78,6 +78,18 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("window.starts"), 1)
         self.app.round_gap.assert_not_called()
 
+    def test_no_new_round_when_rendering_is_frozen_even_with_debug_off(self):
+        self.panel(14)
+        self.page.evaluate("window.requestAnimationFrame = () => 0")
+        self.app.debug = False
+        self.app.start_browser = self.app.open_panel = self.app.stop = Mock()
+        self.app.wait_fight = Mock(return_value=False)
+        with patch("bot.time.sleep"):
+            self.app.run()
+        self.assertIsNone(self.page.evaluate("window.clicked"))
+        record = json.loads((Path(bot.LOGDIR) / "run.jsonl").read_text(encoding="utf8"))
+        self.assertEqual(record["reason"], "render-unavailable")
+
     def test_no_double_spend_after_timeout(self):
         self.panel(29)
         self.app.start_browser = self.app.open_panel = self.app.stop = Mock()
@@ -164,6 +176,19 @@ class PanelTests(unittest.TestCase):
         self.assertTrue(build["victory"])
         self.assertEqual(build["kills"], 2449)
         self.assertEqual(build["end"], "collected")
+
+    def test_debug_records_browser_frames_and_removes_probe_on_exit(self):
+        self.panel(14)
+        self.page.evaluate("window.cc = { director: { getScene: () => ({children: []}) } }")
+        self.app.no_move = True
+        self.app.run_battle(1)
+        path = next(Path(bot.LOGDIR).glob("gamedata_*.jsonl"))
+        sample = json.loads(path.read_text(encoding="utf8").splitlines()[0])["render"]
+        self.assertGreater(sample["fps"], 0)
+        self.assertEqual(sample["visibility"], "visible")
+        self.assertIsInstance(sample["focused"], bool)
+        self.assertIn(sample["windowState"], ("normal", "maximized", "fullscreen"))
+        self.assertTrue(self.page.evaluate("window.__knightFrames === undefined"))
 
     def test_stuck_popup_does_not_count_as_win(self):
         self.settlement()

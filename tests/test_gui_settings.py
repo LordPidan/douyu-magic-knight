@@ -23,6 +23,20 @@ class GuiSettingsTests(unittest.TestCase):
         self.root.withdraw()
         return App(self.root)
 
+    def test_debug_defaults_on_for_existing_settings_and_can_be_disabled(self):
+        self.settings.write_text('{"weekly":true}', encoding="utf-8")
+        app = self.open_app()
+        self.assertTrue(app.debug.get())
+        with patch("threading.Thread.start"):
+            app.start_btn.invoke()
+        self.assertTrue(app.bot.debug)
+        app.debug_box.invoke()
+        self.assertFalse(app.bot.debug)
+        app.root.destroy()
+        app = self.open_app()
+        self.assertFalse(app.debug.get())
+        self.assertTrue(app.weekly.get())
+
     def test_reopen_without_starting(self):
         app = self.open_app()
         app.rid.set("123456")

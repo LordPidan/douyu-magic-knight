@@ -1,4 +1,5 @@
 import json
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -114,6 +115,8 @@ class WeeklyPanelTests(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
+        logs = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(bot, "LOGDIR", logs))
         self.week_reads = 0
         self.page = self.browser.new_page()
         self.addCleanup(self.page.close)

@@ -28,11 +28,12 @@ import shutil
 import argparse
 import datetime
 import tempfile
+from collections import deque
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 from weekly import MAX_ACTIVE_NUM
 from weekly_panel import WeeklyPanel
 
-__version__ = "1.1.4"
+__version__ = "1.1.6"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT
@@ -204,6 +205,9 @@ MAX_SKILL_LEVEL = 6      # 单技能满级（卡片显示 MAX / 终极形态）
 MAX_PASSIVE_NUM = 2      # 被动技能槽上限
 # 近期完整的 30 局每局选卡 22～28 次，末段允许备选或其他未完成技能补位。
 WEEKLY_WAIT_PICKS = 18
+STALL_TIMEOUT = 300
+PROGRESS_WINDOW = 60
+MIN_PROGRESS = 10
 
 # ---------------- 注入的走位 bot ----------------
 # 策略：出现即拾取（用户要求：经验宝石绿/红出现就立刻去吃，血瓶/磁铁同吃）
@@ -878,6 +882,54 @@ JS_SNAPSHOT = r"""
 }
 """
 
+# 调试专用：统计浏览器动画帧回调频率，和游戏自身的模拟速度分开记录。
+JS_RENDER_SAMPLE = r"""
+enabled => {
+  let p = window.__knightFrames;
+  if (!enabled) {
+    if (p) cancelAnimationFrame(p.id);
+    delete window.__knightFrames;
+    return null;
+  }
+  const now = performance.now();
+  if (!p) {
+    p = window.__knightFrames = {frames:0, start:now};
+    function count() {
+      p.frames++;
+      p.id = requestAnimationFrame(count);
+    }
+    p.id = requestAnimationFrame(count);
+  }
+  const elapsed = now - p.start;
+  const fps = elapsed > 0 ? Math.round(p.frames * 10000 / elapsed) / 10 : null;
+  p.start = now;
+  p.frames = 0;
+  return {fps, visibility:document.visibilityState, focused:document.hasFocus()};
+}
+"""
+
+# 开局前的短时检查只返回是否正常。即使关掉诊断采集也不能在隐藏或停帧时扣体力。
+JS_RENDER_READY = r"""
+() => new Promise(resolve => {
+  if (document.hidden) return resolve(false);
+  const start = performance.now();
+  let frames = 0, id;
+  const timeout = setTimeout(() => {
+    cancelAnimationFrame(id);
+    resolve(false);
+  }, 800);
+  function tick() {
+    const elapsed = performance.now() - start;
+    frames++;
+    if (document.hidden || elapsed >= 500) {
+      clearTimeout(timeout);
+      resolve(!document.hidden && frames * 1000 >= elapsed * 10);
+    } else id = requestAnimationFrame(tick);
+  }
+  id = requestAnimationFrame(tick);
+})
+"""
+
 # 在同一次页面调用里核对体力、消耗和点击目标。忽略旁边的抽奖链接和获取体力按钮。
 JS_START_INFO = r"""
 (click) => {
@@ -898,6 +950,7 @@ JS_START_INFO = r"""
     const hero = href?.match(/[?&]hid=(\d+)(?:&|#|$)/);
     if (!hero || +hero[1] !== click.hero) return {status:'changed'};
   }
+  if (click && document.hidden) return {status:'render-unavailable'};
   if (click) btn.click();
   return {status:'ok', left, total};
 }
@@ -931,13 +984,71 @@ def log(*a):
             pass
 
 
+def timer_seconds(timer):
+    match = re.fullmatch(r"(\d+):([0-5]\d)", timer or "")
+    return int(match[1]) * 60 + int(match[2]) if match else None
+
+
+class BattleProgress:
+    """短窗口发现低速。只有持续无进展并且唤醒多次无效才允许重载。"""
+    def __init__(self):
+        self.last_progress = self.last_wake = time.monotonic()
+        self.wakes = 0
+        self.remaining = None
+        self.peaks = {}
+        self.samples = deque()
+
+    def observe(self, st):
+        now = time.monotonic()
+        hud = st.get("hud") or {}
+        remaining = timer_seconds(hud.get("timer"))
+        advanced = False
+        if remaining is not None:
+            if self.remaining != remaining:
+                advanced = True
+            if self.remaining is not None and remaining > self.remaining:
+                self.samples.clear()  # Boss 阶段换表
+            self.remaining = remaining
+        for key, value in (("kills", hud.get("kills")), ("upgrade", st.get("upgradeRoundId")),
+                           ("exp", st.get("exp"))):
+            text = str(value).replace(",", "")
+            if text.isdecimal() and int(text) > self.peaks.get(key, -1):
+                self.peaks[key] = int(text)
+                advanced = True
+        if advanced:
+            self.last_progress = now
+            self.wakes = 0
+        idle = now - self.last_progress
+        if idle >= STALL_TIMEOUT and self.wakes >= 3:
+            return "reload", 0
+        progress = None
+        if remaining is None or st.get("popups"):
+            self.samples.clear()
+        else:
+            self.samples.append((now, remaining))
+            while len(self.samples) > 1 and now - self.samples[1][0] >= PROGRESS_WINDOW:
+                self.samples.popleft()
+            if now - self.samples[0][0] >= PROGRESS_WINDOW:
+                progress = self.samples[0][1] - remaining
+        slow = progress is not None and progress < MIN_PROGRESS
+        if (slow or idle >= PROGRESS_WINDOW) and now - self.last_wake >= PROGRESS_WINDOW:
+            self.samples.clear()
+            self.last_wake = now
+            self.wakes += 1
+            return "wake", progress
+        return "wait", progress
+
+
 class MagicKnightBot:
     def __init__(self, rid=2561707, rounds=0, headless=False, no_move=False, god=False,
-                 gap_min=0.0, gap_max=0.0, limit_dmg=False, weekly=False):
+                 gap_min=0.0, gap_max=0.0, limit_dmg=False, weekly=False, debug=True):
         self.panel_url = ("https://www.douyu.com/pages/vibe-lab-act202608-game/home"
                           "?rid=%d&isAnchorSide=0" % rid)
         self.rounds = rounds
         self.weekly = weekly
+        self.debug = debug
+        self._window_session = None
+        self._sampling = False
         self.weekly_plan = None
         self.headless = headless
         self.no_move = no_move
@@ -1062,8 +1173,14 @@ class MagicKnightBot:
         for _ in range(wait * 2):
             if self._stop:
                 return "stopped"
-            click = {"hero": self.weekly_plan.hero} if self.weekly_plan else True
-            info = self.page.evaluate(JS_START_INFO, click)
+            info = self.page.evaluate(JS_START_INFO, False)
+            if info["status"] == "ok":
+                if not self.wait_render_ready():
+                    return "stopped" if self._stop else "render-unavailable"
+                if self._stop:
+                    return "stopped"
+                click = {"hero": self.weekly_plan.hero} if self.weekly_plan else True
+                info = self.page.evaluate(JS_START_INFO, click)
             status = info["status"]
             if status == "ok":
                 log("当前体力 %d/%d，点击开始游戏（消耗 1 点体力）" %
@@ -1072,6 +1189,24 @@ class MagicKnightBot:
                 return status
             time.sleep(0.5)
         return "nf"
+
+    def wait_render_ready(self):
+        for attempt in range(4):
+            if self._stop:
+                return False
+            try:
+                if attempt:
+                    self.restore_window()
+                    for _ in range(5):
+                        if self._stop:
+                            return False
+                        time.sleep(1)
+                if self.window_state() != "minimized" and self.page.evaluate(JS_RENDER_READY):
+                    return True
+            except Exception as exc:
+                log("渲染检查失败", type(exc).__name__)
+            log("开局前画面刷新异常，暂不开局（%d/4）" % (attempt + 1))
+        return False
 
     def wait_fight(self, timeout=30):
         for _ in range(timeout * 2):
@@ -1370,12 +1505,12 @@ class MagicKnightBot:
                 continue
             self._popup_clicks[pop] = self._popup_clicks.get(pop, 0) + 1
             n = self._popup_clicks[pop]
-            if n > (3 if pop == "fightStop" else 12):
+            if pop == "fightStop" and n > 3:
                 log("  弹窗[%s] %d 次尝试未关闭，重载面板兜底" % (pop, n - 1))
                 self.sh("popup_stuck_%s" % re.sub(r"\W", "_", pop)[:20])
                 self.recover_home()
                 battle_log.append({"ev": "popup_stuck_reload", "popup": pop, "ts": time.time()})
-                return "popup-reload" if pop == "fightStop" else None
+                return "popup-reload"
             if re.search(r"revive|relive|fuhuo", pop, re.I):
                 if self.popup_click(pop, prefer="secondary"):
                     battle_log.append({"ev": "revive_decline", "popup": pop, "ts": time.time()})
@@ -1384,7 +1519,8 @@ class MagicKnightBot:
                 self._seen_popups.add(pop)
                 log("  处理弹窗:", pop)
                 self.sh("popup_%s" % re.sub(r"\W", "_", pop)[:24])
-            button = self.popup_click(pop)
+            # 低帧率下暂停框可能迟到。付费复活页仍由 popup_click 识别并退出。
+            button = self.popup_click(pop, prefer="resume" if pop == "fightPause" else "free")
             if not button:
                 continue
             battle_log.append({"ev": "popup", "popup": pop, "click": n,
@@ -1399,38 +1535,121 @@ class MagicKnightBot:
         except Exception:
             pass
 
-    def resume_battle(self):
-        """计时器卡死时：点暂停按钮 -> 点「继续游戏」唤醒（均为免费操作）"""
+    def window_state(self, restore=False):
+        """只操作助手自己的浏览器窗口，保留最大化及全屏状态。"""
+        if self.headless:
+            return "headless"
         try:
-            hud = self.page.evaluate(JS_HUD)
+            if self._window_session is None:
+                self._window_session = self.page.context.new_cdp_session(self.page)
+            info = self._window_session.send("Browser.getWindowForTarget")
+            state = info["bounds"]["windowState"]
+            if restore and state == "minimized":
+                self._window_session.send("Browser.setWindowBounds", {
+                    "windowId": info["windowId"], "bounds": {"windowState": "normal"}})
+            return state
+        except Exception:
+            return "unknown"
+
+    def restore_window(self):
+        self.window_state(restore=True)
+        self.page.bring_to_front()
+
+    def _render_sample(self, enabled):
+        if not enabled and not self._sampling:
+            return None
+        try:
+            sample = self.page.evaluate(JS_RENDER_SAMPLE, enabled)
+            self._sampling = enabled
+            if enabled and sample:
+                sample["windowState"] = self.window_state()
+                return sample
+        except Exception:
+            # 导航或窗口销毁时不能让诊断中断战斗。
+            return None
+
+    def resume_battle(self):
+        """先恢复显示，仍然缓慢时才尝试免费暂停、继续。"""
+        try:
+            self.restore_window()
+            if self._stop or self.page.evaluate(JS_ACTIVE_POPUPS):
+                return
+            before = timer_seconds((self.page.evaluate(JS_HUD) or {}).get("timer"))
+            for _ in range(4):
+                if self._stop:
+                    return
+                time.sleep(1)
+            if self._stop or self.page.evaluate(JS_ACTIVE_POPUPS):
+                return
+            hud = self.page.evaluate(JS_HUD) or {}
+            after = timer_seconds(hud.get("timer"))
+            if before is not None and after is not None and (after > before or before - after >= 2):
+                return
             if hud and hud.get("stopBtn"):
                 css = self.page.evaluate(JS_WORLD_TO_CSS, hud["stopBtn"])
                 self.page.mouse.click(css[0], css[1])
                 time.sleep(2)
                 pops = self.page.evaluate(JS_ACTIVE_POPUPS)
-                if pops == ["fightPause"]:
+                if not self._stop and pops == ["fightPause"]:
                     self.popup_click("fightPause", prefer="resume")
         except Exception as e:
             log("resume 失败:", str(e)[:80])
 
     def recover_home(self):
-        """弹窗卡死兜底：重载面板页回主页（放弃当前结算展示，避免永久卡死）"""
+        """重载面板并等待引擎就绪。主页体力和战斗状态仍需单独确认。"""
+        if self._stop:
+            return False
         log("重载面板页面...")
         try:
             self.page.reload(wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
             log("reload 失败:", str(e)[:80])
+            return False
         try:
-            for i in range(40):
+            for _ in range(40):
+                if self._stop:
+                    return False
                 time.sleep(2)
                 if self.page.evaluate(
                         "() => !!(window.cc && cc.director.getScene && cc.director.getScene())"):
                     break
+            else:
+                return False
         except Exception:
-            pass
+            return False
         time.sleep(4)
         self._popup_clicks = {}
         self._seen_popups = set()
+        return not self._stop
+
+    def recover_timeout(self, idx, blog):
+        """只读取重载后的状态，不在恢复过程中点击开局。"""
+        log("第 %d 局连续 %d 秒无进展且多次唤醒无效，检查结算并恢复面板" % (idx, STALL_TIMEOUT))
+        self.sh("timeout_%d" % idx)
+        if self._stop:
+            return "user-stop"
+        try:
+            if "fightStop" in self.page.evaluate(JS_ACTIVE_POPUPS):
+                result = self.handle_popups(["fightStop"], blog)
+                if result:
+                    return result
+        except Exception as exc:
+            log("超时后无法检查原场景结算，尝试重载", type(exc).__name__)
+        if self.recover_home():
+            self.dismiss_notice()
+            for _ in range(20):
+                if self._stop:
+                    return "user-stop"
+                if self.page.evaluate(JS_HAS_FIGHT):
+                    return "resume"
+                panel = self.page.evaluate(JS_START_INFO, False)
+                if panel["status"] in ("ok", "exhausted"):
+                    log("超时后已返回主页，剩余体力 %d" % panel["left"])
+                    return "timeout"
+                if panel["status"] == "unknown":
+                    break
+                time.sleep(1)
+        return "user-stop" if self._stop else "timeout-unconfirmed"
 
     # ---------- 单局 ----------
     def _log_data(self, obj):
@@ -1443,24 +1662,8 @@ class MagicKnightBot:
         except Exception:
             pass
 
-    def run_battle(self, idx):
-        log("=== 第 %d 局 ===" % idx)
-        tsname = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        logfn = os.path.join(LOGDIR, "battle_%s.jsonl" % tsname)
-        self._dfn = os.path.join(LOGDIR, "gamedata_%s.jsonl" % tsname)
-        if self.weekly_plan:
-            p = self.weekly_plan
-            self._log_data({"ev": "weekly_plan", "ts": time.time(), "hero": p.hero,
-                            "budget": p.budget, "stamps": p.stamps, "targets": p.targets,
-                            "starter": p.starter, "alternatives": p.alternatives,
-                            "skills": p.skill_details})
-        blog = []
-        self._seen_popups = set()
-        self._popup_clicks = {}
-        self._skill_archive = {}     # 技能档案：name/type -> {seen, picked, maxLevel}
-        self._last_skills = {}
-        st = {}
-        self._bmax = {"kills": 0, "gold": 0}   # 局内击杀/金币峰值（局末 hud 会清空）
+    def _inject_battle(self):
+        self._render_sample(self.debug)
         if self.god:
             try:
                 self.page.evaluate(GOD_MODE_JS, {"god": True})
@@ -1482,12 +1685,31 @@ class MagicKnightBot:
                     % ("无敌猎杀·不躲避" if (self.god or self.limit_dmg) else "常规躲避"))
             except Exception as e:
                 log("注入 bot 失败:", e)
+
+    def run_battle(self, idx):
+        log("=== 第 %d 局 ===" % idx)
+        tsname = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        logfn = os.path.join(LOGDIR, "battle_%s.jsonl" % tsname)
+        self._dfn = os.path.join(LOGDIR, "gamedata_%s.jsonl" % tsname)
+        if self.weekly_plan:
+            p = self.weekly_plan
+            self._log_data({"ev": "weekly_plan", "ts": time.time(), "hero": p.hero,
+                            "budget": p.budget, "stamps": p.stamps, "targets": p.targets,
+                            "starter": p.starter, "alternatives": p.alternatives,
+                            "skills": p.skill_details})
+        blog = []
+        self._seen_popups = set()
+        self._popup_clicks = {}
+        self._skill_archive = {}     # 技能档案：name/type -> {seen, picked, maxLevel}
+        self._last_skills = {}
+        st = {}
+        self._bmax = {"kills": 0, "gold": 0}   # 局内击杀/金币峰值（局末 hud 会清空）
+        self._inject_battle()
         t0 = time.time()
+        monitor = BattleProgress()
+        resumed = False
         last_dump = 0
-        last_progress = time.time()
-        last_timer = None
-        end_reason = "timeout"
-        while time.time() - t0 < 900:          # 单局上限 15 分钟
+        while True:
             if self._stop:
                 end_reason = "user-stop"
                 break
@@ -1516,13 +1738,18 @@ class MagicKnightBot:
                 except Exception:
                     pass
             time.sleep(1.0)
+            if self._stop:
+                end_reason = "user-stop"
+                break
             try:
                 st = self.page.evaluate(JS_SNAPSHOT)
                 st["hud"] = self.page.evaluate(JS_HUD)
             except Exception as e:
                 log("快照失败:", str(e)[:80])
-                continue
+                st = {"fight": True, "unavailable": True}
             now = time.time()
+            if self.debug != self._sampling:
+                self._render_sample(self.debug)
             if now - last_dump >= 5:
                 last_dump = now
                 try:
@@ -1549,6 +1776,10 @@ class MagicKnightBot:
                        "chest": st.get("chest"), "buff": st.get("buff"),
                        "rare": st.get("rare"),
                        "dropTypes": st.get("dropTypes")}
+                if self.debug:
+                    sample = self._render_sample(True)
+                    if sample and self.debug:
+                        rec["render"] = sample
                 if sk:
                     self._last_skills = sk       # 局末搭配快照用
                     rec["skills"] = sk
@@ -1562,6 +1793,8 @@ class MagicKnightBot:
                             ar["levels"].append(a.get("level"))
                 self._log_data(rec)
             hud = st.get("hud") or {}
+            if "fightPause" not in (st.get("popups") or []):
+                self._popup_clicks.pop("fightPause", None)
             for key in ("kills", "gold"):
                 value = str(hud.get(key) or "").replace(",", "")
                 if value.isdecimal():
@@ -1575,17 +1808,26 @@ class MagicKnightBot:
                 end_reason = "fight-gone"
                 break
             # ⚠️ 绝技(finalSkillButton)消耗鱼翅，永不触碰
-            # 卡死检测：计时器 90 秒不动且无弹窗 -> 暂停/继续唤醒
-            timer = (st.get("hud") or {}).get("timer")
-            if timer and timer == last_timer and not st.get("popups"):
-                if now - last_progress > 90:
-                    log("  计时器卡住（%s），尝试暂停/继续唤醒" % timer)
-                    self.resume_battle()
-                    blog.append({"ev": "stall_resume", "timer": timer, "ts": now})
-                    last_progress = now
-            else:
-                last_progress = now
-                last_timer = timer
+            action, progress = monitor.observe(st)
+            if action == "reload":
+                if resumed:
+                    end_reason = "timeout-unconfirmed"
+                    break
+                end_reason = self.recover_timeout(idx, blog)
+                blog.append({"ev": "timeout_recovery", "result": end_reason, "ts": time.time()})
+                if end_reason != "resume":
+                    break
+                log("重载后原战斗仍在，继续接管第 %d 局" % idx)
+                resumed = True
+                monitor = BattleProgress()
+                self._inject_battle()
+                continue
+            if action == "wake" and not self._stop:
+                timer = hud.get("timer")
+                log("  战斗过慢（%s），尝试恢复窗口并唤醒" % (timer or "计时不可用"))
+                self.resume_battle()
+                blog.append({"ev": "stall_resume", "timer": timer, "ts": now,
+                             "progress": progress})
             if int(now) % 30 == 0:
                 log("  局内 分钟=%s 击杀=%s 金币=%s 敌人=%s 最近=%s Boss=%s(%s) 箱=%s 稀有=%s 距=%s 血=%s 无敌=%s 限伤=%s 弹窗=%s" %
                     (hud.get("timer"), hud.get("kills"), hud.get("gold"),
@@ -1597,9 +1839,7 @@ class MagicKnightBot:
                                           round(st["limit"]["minRatio"], 2)))
                       if st.get("limit") and st["limit"].get("on") else "关"),
                      st.get("popups")))
-        else:
-            end_reason = "timeout"
-
+        self._render_sample(False)
         # 战斗节点可能比结算界面先消失，先收尾再写入胜负。
         if end_reason == "fight-gone":
             for _ in range(8):
@@ -1653,6 +1893,8 @@ class MagicKnightBot:
             ", ".join("%s(%d)" % (k, v) for k, v in sorted(active_now.items(),
                                                            key=lambda x: -x[1]))[:160]))
 
+        return end_reason
+
     # ---------- 主循环 ----------
     def prepare_weekly(self, weekly, idx):
         for attempt in range(2):
@@ -1665,14 +1907,14 @@ class MagicKnightBot:
                 panel = self.page.evaluate(JS_START_INFO, False)
                 if panel["status"] == "exhausted":
                     log("今日体力已用完，停止挂机")
-                    return "finished"
+                    return "exhausted"
                 if panel["status"] != "ok":
                     raise ValueError("无法确认体力或开局消耗")
                 budget = min(self.rounds - idx, panel["left"]) if self.rounds else panel["left"]
                 self.weekly_plan = weekly.prepare(budget)
                 if not self.weekly_plan:
                     log("周成就：免费可做的档位已全部达成，停止挂机。奖励请手动领取")
-                    return "finished"
+                    return "weekly-complete"
                 p = self.weekly_plan
                 log("周成就：剩余 %d 局，理想新增 %d 枚陪伴印章，本局英雄 %s，伴生技能 %s，目标技能（同屏按序选）%s" %
                     (budget, p.stamps, weekly.hero_names.get(p.hero, p.hero), p.starter[1],
@@ -1693,37 +1935,48 @@ class MagicKnightBot:
         return "stop"
 
     def run(self):
-        if self._stop:
-            return
-        self.start_browser()
+        idx = 0
+        reason = "user-stop"
+        last_battle = None
         try:
+            if self._stop:
+                return
+            self.start_browser()
             if self._stop:
                 return
             weekly = WeeklyPanel(self.page, lambda: self._stop) if self.weekly else None
             self.open_panel()
-            idx = 0
             fail = 0
             while True:
                 if self._stop:
                     log("收到停止信号，退出")
                     break
                 if self.rounds and idx >= self.rounds:
+                    reason = "round-limit"
                     log("已完成 %d 局，退出" % self.rounds)
                     break
                 self.dismiss_notice()      # 公告浮层会盖住「开始游戏」，开下一把前先清掉
                 if weekly:
                     status = self.prepare_weekly(weekly, idx)
-                    if status == "finished":
+                    if status in ("exhausted", "weekly-complete"):
+                        reason = status
                         break
                     if status != "ready":
+                        reason = "weekly-prepare-failed"
                         return
                 res = self.click_start()
+                if res == "render-unavailable":
+                    reason = res
+                    log("无法确认画面恢复正常，停止挂机，未消耗本局体力")
+                    return
                 if weekly and res not in ("ok", "exhausted"):
+                    reason = "weekly-start-" + res
                     log("周成就：开局前状态变化或已停止，取消开局", res)
                     return
                 if res == "ok":
                     fail = 0
                 elif res in ("exhausted", "unknown", "stopped"):
+                    reason = "cost-unknown" if res == "unknown" else res
                     if res == "exhausted":
                         log("今日体力已用完，停止挂机")
                     elif res == "unknown":
@@ -1735,21 +1988,20 @@ class MagicKnightBot:
                         continue                    # 关掉公告后立刻重试（不算失败）
                     if self.wait_fight(2):
                         log("检测到战斗进行中，接管")
-                        idx += 1
-                        self.run_battle(idx)
-                        time.sleep(5)
+                        fail = 0
+                    else:
+                        fail += 1
+                        if fail == 5:
+                            log("开始按钮多次未找到，重载面板恢复")
+                            self.sh("start_fail_%d" % idx)
+                            self.recover_home()
+                        elif fail >= 12:
+                            reason = "start-not-found"
+                            log("连续 %d 次无法开始，判定异常，退出" % fail)
+                            break
+                        time.sleep(8)
                         continue
-                    fail += 1
-                    if fail == 5:
-                        log("开始按钮多次未找到，重载面板恢复")
-                        self.sh("start_fail_%d" % idx)
-                        self.recover_home()
-                    elif fail >= 12:
-                        log("连续 %d 次无法开始，判定异常，退出" % fail)
-                        break
-                    time.sleep(8)
-                    continue
-                if not self.wait_fight(35):
+                if res == "ok" and not self.wait_fight(35):
                     if self._stop:
                         return
                     log("35 秒未进入战斗（弹窗拦截/卡界面），截图排查")
@@ -1761,9 +2013,14 @@ class MagicKnightBot:
                     except Exception:
                         pass
                     log("开局结果不明，为避免重复消耗体力，停止挂机")
+                    reason = "start-unconfirmed"
                     return
                 idx += 1
-                self.run_battle(idx)
+                last_battle = self.run_battle(idx)
+                if last_battle == "timeout-unconfirmed":
+                    reason = last_battle
+                    log("超时后无法确认战斗结束，停止挂机")
+                    return
                 if self._stop:
                     break
                 time.sleep(5)
@@ -1775,14 +2032,17 @@ class MagicKnightBot:
                 if self.rounds and idx >= self.rounds:
                     continue                 # 已是最后一局，不必等待
                 if panel["status"] == "exhausted":
+                    reason = "exhausted"
                     log("今日体力已用完，停止挂机")
                     break
                 if panel["status"] == "unknown":
+                    reason = "cost-unknown"
                     log("无法确认仅消耗 1 点体力，停止挂机")
                     return
                 if weekly and max(self.gap_min, self.gap_max) > 0:
                     try:
                         if weekly.completed():
+                            reason = "weekly-complete"
                             log("周成就：免费可做的档位已全部达成，停止挂机。奖励请手动领取")
                             break
                     except InterruptedError:
@@ -1798,8 +2058,20 @@ class MagicKnightBot:
                 except Exception as e:
                     log("周成就：未能确认恢复原英雄，请检查出战状态", str(e)[:100])
         except KeyboardInterrupt:
+            reason = "user-stop"
             log("手动停止")
+        except Exception as exc:
+            reason = "error-" + type(exc).__name__
+            raise
         finally:
+            record = {"ev": "run_end", "ts": time.time(), "version": __version__,
+                      "reason": "user-stop" if self._stop else reason, "rounds": idx,
+                      "last_battle": last_battle, "weekly": self.weekly}
+            try:
+                with open(os.path.join(LOGDIR, "run.jsonl"), "a", encoding="utf-8") as f:
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                log("停止原因写入失败", exc)
             self.stop()
 
 
@@ -1878,6 +2150,7 @@ if __name__ == "__main__":
     ap.add_argument("--rid", type=int, default=2561707, help="斗鱼房间号")
     ap.add_argument("--rounds", type=int, default=0, help="局数上限，0=不限")
     ap.add_argument("--weekly", action="store_true", help="周成就优先")
+    ap.add_argument("--no-debug", action="store_true", help="关闭额外的渲染诊断采集")
     ap.add_argument("--headless", action="store_true", help="无头模式")
     ap.add_argument("--no-move", action="store_true", help="只开局不走位")
     ap.add_argument("--god", action="store_true", help="无敌模式（setInvincible 常驻，真实免伤）")
@@ -1889,4 +2162,4 @@ if __name__ == "__main__":
     MagicKnightBot(rid=args.rid, rounds=args.rounds,
                    headless=args.headless, no_move=args.no_move,
                    god=args.god, gap_min=args.gap_min, gap_max=args.gap_max,
-                   limit_dmg=args.limit_dmg, weekly=args.weekly).run()
+                   limit_dmg=args.limit_dmg, weekly=args.weekly, debug=not args.no_debug).run()
