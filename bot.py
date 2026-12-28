@@ -33,7 +33,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 from weekly import MAX_ACTIVE_NUM
 from weekly_panel import WeeklyPanel
 
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_FROZEN = getattr(sys, "frozen", False)          # PyInstaller 打包后为 True
 APP_DIR = os.path.dirname(sys.executable) if IS_FROZEN else ROOT
@@ -943,7 +943,9 @@ JS_START_INFO = r"""
   const label = (btn.innerText || '').replace(/\s/g,'');
   const aria = (btn.getAttribute('aria-label') || '').replace(/\s/g,'');
   if (label !== '消耗1点体力' || (aria && aria !== '开始游戏，消耗1点体力'))
-    return {status:'unknown',left,total};
+    return {status:'unknown',left,total,label:label.slice(0,48),aria:aria.slice(0,48),
+            disabled:btn.disabled || btn.getAttribute('aria-disabled') === 'true',
+            visibility:getComputedStyle(btn).visibility};
   if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return {status:'nf'};
   if (click && click.hero) {
     const href = document.querySelector('a[data-type="hero"]')?.getAttribute('href');
@@ -1049,6 +1051,7 @@ class MagicKnightBot:
         self.debug = debug
         self._window_session = None
         self._sampling = False
+        self._start_mismatches = deque(maxlen=12)
         self.weekly_plan = None
         self.headless = headless
         self.no_move = no_move
@@ -1168,19 +1171,36 @@ class MagicKnightBot:
             log("关闭公告失败:", str(e)[:80])
             return False
 
+    def _check_start(self, phase, *, start=False, retries=10):
+        """只重试尚未点击的文案不匹配。点击前仍须重新核对渲染、费用和英雄。"""
+        for attempt in range(retries + 1):
+            if self._stop:
+                return {"status": "stopped"}
+            info = self.page.evaluate(JS_START_INFO, False)
+            check = phase
+            if start and info["status"] == "ok":
+                if not self.wait_render_ready():
+                    return {"status": "stopped" if self._stop else "render-unavailable"}
+                if self._stop:
+                    return {"status": "stopped"}
+                click = {"hero": self.weekly_plan.hero} if self.weekly_plan else True
+                check = "before-click"
+                info = self.page.evaluate(JS_START_INFO, click)
+            if info["status"] != "unknown":
+                return info
+            if not attempt:
+                log("开局按钮消耗暂时无法确认，等待页面稳定后重新核对")
+            if self.debug and attempt in (0, retries):
+                self._start_mismatches.append({"ts": time.time(), "phase": check,
+                                               "attempt": attempt + 1, **info})
+            if attempt < retries:
+                time.sleep(0.5)
+        return info
+
     def click_start(self, wait=30):
         """仅允许明确消耗 1 点体力的开局，余量从当前面板实时读取。"""
         for _ in range(wait * 2):
-            if self._stop:
-                return "stopped"
-            info = self.page.evaluate(JS_START_INFO, False)
-            if info["status"] == "ok":
-                if not self.wait_render_ready():
-                    return "stopped" if self._stop else "render-unavailable"
-                if self._stop:
-                    return "stopped"
-                click = {"hero": self.weekly_plan.hero} if self.weekly_plan else True
-                info = self.page.evaluate(JS_START_INFO, click)
+            info = self._check_start("start", start=True, retries=min(10, wait * 2 - 1))
             status = info["status"]
             if status == "ok":
                 log("当前体力 %d/%d，点击开始游戏（消耗 1 点体力）" %
@@ -1642,7 +1662,7 @@ class MagicKnightBot:
                     return "user-stop"
                 if self.page.evaluate(JS_HAS_FIGHT):
                     return "resume"
-                panel = self.page.evaluate(JS_START_INFO, False)
+                panel = self._check_start("recovery")
                 if panel["status"] in ("ok", "exhausted"):
                     log("超时后已返回主页，剩余体力 %d" % panel["left"])
                     return "timeout"
@@ -1904,7 +1924,7 @@ class MagicKnightBot:
                 if attempt:
                     self.open_panel()
                     self.dismiss_notice()
-                panel = self.page.evaluate(JS_START_INFO, False)
+                panel = self._check_start("weekly-plan")
                 if panel["status"] == "exhausted":
                     log("今日体力已用完，停止挂机")
                     return "exhausted"
@@ -1936,6 +1956,7 @@ class MagicKnightBot:
 
     def run(self):
         idx = 0
+        self._start_mismatches.clear()
         reason = "user-stop"
         last_battle = None
         try:
@@ -2026,7 +2047,9 @@ class MagicKnightBot:
                 time.sleep(5)
                 if self._stop:
                     break
-                panel = self.page.evaluate(JS_START_INFO, False)
+                panel = self._check_start("settlement")
+                if self._stop:
+                    break
                 if "left" in panel:
                     log("结算后体力 %d/%d" % (panel["left"], panel["total"]))
                 if self.rounds and idx >= self.rounds:
@@ -2067,6 +2090,8 @@ class MagicKnightBot:
             record = {"ev": "run_end", "ts": time.time(), "version": __version__,
                       "reason": "user-stop" if self._stop else reason, "rounds": idx,
                       "last_battle": last_battle, "weekly": self.weekly}
+            if self.debug and self._start_mismatches:
+                record["start_mismatches"] = list(self._start_mismatches)
             try:
                 with open(os.path.join(LOGDIR, "run.jsonl"), "a", encoding="utf-8") as f:
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")

@@ -169,6 +169,25 @@ class WeeklyPanelTests(unittest.TestCase):
                 row["detail"][0].update(cur=3, done=1)
         self.assertEqual(self.run_bot(won), [2, "start", 1])
 
+    def test_second_round_waits_for_start_label_after_hero_page(self):
+        # 模拟第二局从英雄页返回时，按钮已占位但布局暂时隐藏。
+        self.home = HOME.replace("function back(){", """function back(){
+          const fromHeroes = !!document.querySelector('[data-hcid]');
+        """).replace("document.body.innerHTML=home;", """
+          document.body.innerHTML=home;
+          if (fromHeroes && events.includes('start')) {
+            const btn = document.querySelector('button[data-type=game]');
+            btn.style.visibility = 'hidden';
+            const rects = btn.getClientRects.bind(btn);
+            let reads = 0;
+            btn.getClientRects = () => {
+              if (++reads === 2) btn.style.visibility = 'visible';
+              return rects();
+            };
+          }
+        """)
+        self.assertEqual(self.run_bot(lambda app: "collected"), [2, "start", "start", 1])
+
     def test_missing_progress_retries_once_then_never_starts(self):
         self.data["list"].pop()
         self.assertEqual(self.run_bot(lambda app: self.fail("不应开局")), [])

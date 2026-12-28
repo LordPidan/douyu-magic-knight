@@ -100,6 +100,39 @@ class PanelTests(unittest.TestCase):
         self.app.wait_fight.assert_called_once()
         self.app.run_battle.assert_not_called()
 
+    def test_cost_changes_during_render_check_never_clicks_and_records_diagnostic(self):
+        self.panel(13)
+        self.app.start_browser = self.app.open_panel = self.app.stop = Mock()
+        self.page.evaluate("""() => {
+            const btn = document.querySelector('button');
+            const rects = btn.getClientRects.bind(btn);
+            btn.getClientRects = () => {
+                btn.getClientRects = rects;
+                requestAnimationFrame(() => {
+                    btn.setAttribute('aria-label', '开始游戏，消耗 1000 骑士币');
+                });
+                return rects();
+            };
+        }""")
+        with patch("bot.time.sleep"):
+            self.app.run()
+        self.assertIsNone(self.page.evaluate("window.clicked"))
+        record = json.loads((Path(bot.LOGDIR) / "run.jsonl").read_text(encoding="utf8"))
+        self.assertEqual(record["reason"], "cost-unknown")
+        self.assertEqual(record["rounds"], 0)
+        self.assertEqual(record["start_mismatches"][0]["phase"], "before-click")
+        self.assertEqual(record["start_mismatches"][-1]["aria"], "开始游戏，消耗1000骑士币")
+
+    def test_persistent_mismatch_is_not_logged_when_debug_is_disabled(self):
+        self.panel(13, "消耗 2 点体力")
+        self.app.debug = False
+        self.app.start_browser = self.app.open_panel = self.app.stop = Mock()
+        with patch("bot.time.sleep"):
+            self.app.run()
+        self.assertIsNone(self.page.evaluate("window.clicked"))
+        record = json.loads((Path(bot.LOGDIR) / "run.jsonl").read_text(encoding="utf8"))
+        self.assertNotIn("start_mismatches", record)
+
     def settlement(self, viewport=bot.GAME_VIEWPORT):
         # 面板实测固定宽度 750，设计高度 1334。模拟居中弹窗底部的收下按钮。
         w, h = viewport
